@@ -1,0 +1,13 @@
+# Opt-in overlay for the host-created Google refresh grant. Set
+# AXIOM_GOOGLE_AUTH_DIR to the directory containing credentials.json.
+services:
+  axiom:
+    environment:
+      AXIOM_GOOGLE_ENABLED: "true"
+    volumes:
+      - type: bind
+        source: ${AXIOM_GOOGLE_AUTH_DIR:?Set AXIOM_GOOGLE_AUTH_DIR to AXIOM's local google directory.}
+        target: /data/google
+        read_only: true
+        bind:
+          create_host_path: false

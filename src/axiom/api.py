@@ -1,0 +1,469 @@
+"""Local HTTP commands and event projections for the React chat client."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from collections.abc import AsyncIterator, Awaitable
+from typing import Literal
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from axiom.browser import SCREENSHOT_MIME
+from axiom.config import Settings
+from axiom.records import Chat, Run
+from axiom.runtime import IncompatibleRunError, Runtime
+from axiom.storage import ConflictError, StorageError
+from axiom.workspace import WorkspaceError
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _ProjectBody(_Body):
+    name: str
+    mount_id: str | None = None
+    folder: str = ""
+
+
+class _ChatBody(_Body):
+    title: str = "New chat"
+    project_id: str | None = None
+
+
+class _WorkspaceBody(_Body):
+    mount_id: str | None = None
+    folder: str | None = None
+    mode: Literal["discussion", "readonly", "edit", "review"]
+    expected_revision: int = Field(ge=0, strict=True)
+
+
+class _MessageBody(_Body):
+    text: str
+    model_key: str
+    submission_id: str = Field(min_length=1)
+    windows_task: bool = Field(default=False, strict=True)
+
+
+class _SourceBody(_Body):
+    revision: int = Field(ge=1, strict=True)
+    replacement: str | None
+
+
+class _DecisionBody(_Body):
+    review_token: str = Field(min_length=1)
+    decision_id: str = Field(min_length=1)
+    decisions: dict[str, dict]
+
+
+def _local_request(request: Request) -> None:
+    """Keep the loopback workspace API out of cross-origin browser pages."""
+    if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise HTTPException(403, "Use AXIOM's local address.")
+    origin = request.headers.get("origin")
+    if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
+        raise HTTPException(403, "Use the AXIOM page to access this workspace.")
+    if request.method in {"GET", "HEAD"}:
+        return
+    if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
+        raise HTTPException(403, "Use the AXIOM page to change this workspace.")
+
+
+def _require_json(request: Request) -> None:
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(415, "Send a JSON request.")
+
+
+def _runtime(request: Request) -> Runtime:
+    runtime = getattr(request.app.state, "runtime", None)
+    if runtime is None:
+        raise HTTPException(503, "AXIOM is not ready.")
+    return runtime
+
+
+async def _command[T](operation: Awaitable[T]) -> T:
+    try:
+        return await operation
+    except (ConflictError, IncompatibleRunError, WorkspaceError) as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except StorageError as exc:
+        if str(exc) in {"Chat not found.", "Run not found.", "Project not found.", "Source not found."}:
+            raise HTTPException(404, str(exc)) from None
+        raise HTTPException(503, "AXIOM could not update its records. Try again.") from None
+    except sqlite3.Error:
+        raise HTTPException(503, "AXIOM could not update its records. Retry the same operation.") from None
+    except OSError:
+        raise HTTPException(503, "A required workspace or data file is unavailable.") from None
+
+
+def _pick(row: dict, *keys: str) -> dict:
+    return {key: row[key] for key in keys if key in row}
+
+
+def _chat_view(chat: Chat) -> dict:
+    return {"id": chat.id, "title": chat.title, "project_id": chat.project_id}
+
+
+def _binding_view(binding: dict | None) -> dict | None:
+    return (
+        _pick(binding, "mount_id", "folder", "host_path", "container_path", "mode", "revision", "revoked", "error")
+        if binding
+        else None
+    )
+
+
+def _trace_view(trace: dict) -> dict:
+    entries = []
+    for entry in trace.get("entries", []):
+        row = _pick(entry, "id", "kind", "name", "text", "status")
+        if receipt := entry.get("mcp"):
+            row["tool_call_id"] = entry["tool_call_id"]
+            row["mcp"] = _pick(
+                receipt, "server", "status", "dispatched", "structured", "truncated", "result_digest",
+                "stage", "reason",
+            )
+        entries.append(row)
+    return {
+        **_pick(
+            trace,
+            "id",
+            "run_id",
+            "status",
+            "label",
+            "model_label",
+            "elapsed_ms",
+            "started_at",
+            "timing_incomplete",
+        ),
+        "entries": entries,
+    }
+
+
+def _usage_view(usage: dict) -> dict:
+    return _pick(usage, "input_tokens", "output_tokens", "total_tokens")
+
+
+def _run_view(row: dict, trace: dict) -> dict:
+    outcome = row.get("outcome") or {}
+    return {
+        **_pick(row, "id", "status", "model_key", "model_label"),
+        "work_trace": trace,
+        "usage": _usage_view(row.get("usage", {})),
+        "screenshots": row.get("screenshots", []),
+        "outcome": {
+            **_pick(outcome, "reason", "message", "error_type"),
+            "workspace_effects": [
+                {
+                    **_pick(effect, "operation_id", "kind", "status", "path"),
+                    "receipt": _pick(
+                        effect.get("receipt") or {},
+                        "digest",
+                        "verified",
+                        "saved",
+                        "bound",
+                        "binding_error",
+                        "reference_revision",
+                        "deleted",
+                        "error",
+                    ),
+                }
+                for effect in outcome.get("workspace_effects", [])
+            ],
+        },
+    }
+
+
+def _review_view(review: dict | None) -> dict | None:
+    if review is None:
+        return None
+    return {
+        **_pick(
+            review,
+            "run_id",
+            "review_token",
+            "captured_model_label",
+            "mode",
+            "mount_id",
+            "binding_revision",
+            "can_decide",
+            "can_reject",
+            "disabled_reason",
+        ),
+        **(
+            {"browser_target": _pick(review["browser_target"], "page_url", "before_count")}
+            if review.get("browser_target")
+            else {}
+        ),
+        **(
+            {"desktop_target": _pick(
+                review["desktop_target"], "app", "window_title", "control", "handoff_seconds"
+            )}
+            if review.get("desktop_target")
+            else {}
+        ),
+        "interrupts": [
+            {
+                "id": interrupt["id"],
+                "action_requests": [
+                    _pick(action, "name", "args", "description")
+                    for action in interrupt["action_requests"]
+                ],
+                "review_configs": [
+                    _pick(config, "action_name", "allowed_decisions")
+                    for config in interrupt["review_configs"]
+                ],
+            }
+            for interrupt in review["interrupts"]
+        ],
+    }
+
+
+async def _chat(runtime: Runtime, chat_id: str) -> Chat:
+    chat = await runtime.store.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(404, "Chat not found.")
+    return chat
+
+
+async def _run(runtime: Runtime, chat_id: str, run_id: str) -> Run:
+    await _chat(runtime, chat_id)
+    run = await runtime.store.get_run(run_id)
+    if run is None or run.chat_id != chat_id:
+        raise HTTPException(404, "Run not found in this chat.")
+    return run
+
+
+async def _snapshot(runtime: Runtime, chat_id: str) -> dict:
+    view = await _command(runtime.view(chat_id, include_live=False))
+    chat = await _chat(runtime, chat_id)
+    return {
+        **_pick(
+            view, "chat_id", "message_run_ids", "status", "active_run_id", "resume_run_id", "can_resume"
+        ),
+        "chat": _chat_view(chat),
+        "messages": [_pick(message, "role", "content", "source_id", "revision") for message in view["messages"]],
+        "runs": [_run_view(row, _trace_view(row["work_trace"])) for row in view["runs"]],
+        "project_binding": _binding_view(view.get("project_binding")),
+        "pending_review": _review_view(view.get("pending_review")),
+        "usage": _usage_view(view.get("usage", {})),
+    }
+
+
+def _event(name: str, payload: dict) -> str:
+    return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=True, separators=(',', ':'))}\n\n"
+
+
+async def _events(runtime: Runtime, chat_id: str) -> AsyncIterator[str]:
+    # Register before the snapshot so a command racing initial connection is observed.
+    with runtime.subscribe(chat_id) as pending:
+        update = "snapshot"
+        active_run_id = None
+        while True:
+            if update == "snapshot":
+                try:
+                    snapshot = await _snapshot(runtime, chat_id)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    yield _event("deleted", {})
+                    return
+                active_run_id = snapshot.get("active_run_id")
+                yield _event("snapshot", snapshot)
+            live = runtime.live_update(chat_id)
+            if live is not None and live["run_id"] == active_run_id:
+                yield _event(
+                    "live",
+                    {
+                        "run_id": live["run_id"],
+                        "text": live["text"],
+                        "work_trace": _trace_view(live["work_trace"]),
+                    },
+                )
+            while True:
+                try:
+                    update = await asyncio.wait_for(pending.get(), timeout=15)
+                    break
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+            if update == "live":
+                await asyncio.sleep(0.08)
+                if not pending.empty():
+                    update = pending.get_nowait()
+
+
+def _ack(run: Run) -> dict:
+    return {"run_id": run.id, "status": run.status}
+
+
+def register_api(app: FastAPI, settings: Settings) -> None:
+    router = APIRouter(prefix="/api/v1", dependencies=[Depends(_local_request)])
+    json_body = [Depends(_require_json)]
+
+    @router.get("/workspace")
+    async def workspace(request: Request) -> dict:
+        projects = await _runtime(request).store.list_projects()
+        return {
+            "projects": [{"id": project.id, "name": project.name} for project in projects],
+            "models": [{"key": model.key, "label": model.label} for model in settings.models.values()],
+            "mounts": [
+                {
+                    "id": mount.id,
+                    "host_path": mount.host_path,
+                    "container_path": mount.container_path,
+                }
+                for mount in settings.project_mounts
+            ],
+            "default_model": settings.default_model,
+            "windows_connector": settings.windows_connector is not None,
+            "windows_tasks": any(
+                server.key == "windows" and server.enabled for server in settings.mcp_servers
+            ),
+        }
+
+    @router.post("/windows/folder-picker", dependencies=json_body)
+    async def pick_windows_folder(request: Request, body: _Body) -> dict | None:
+        return await _command(_runtime(request).workspace.pick_windows_folder())
+
+    @router.post("/projects", status_code=201, dependencies=json_body)
+    async def create_project(request: Request, body: _ProjectBody) -> dict:
+        project = await _command(
+            _runtime(request).create_project(
+                body.name.strip(), mount_id=body.mount_id, folder=body.folder
+            )
+        )
+        return {"id": project.id, "name": project.name}
+
+    @router.get("/folders")
+    async def browse_folders(request: Request, mount_id: str, folder: str = "") -> dict:
+        return await _command(_runtime(request).workspace.browse(mount_id, folder))
+
+    @router.delete("/projects/{project_id}", status_code=204)
+    async def delete_project(request: Request, project_id: str) -> Response:
+        await _command(_runtime(request).delete_project(project_id))
+        return Response(status_code=204)
+
+    @router.get("/projects/{project_id}/workspace")
+    async def read_binding(request: Request, project_id: str) -> dict | None:
+        return _binding_view(await _command(_runtime(request).workspace_binding(project_id)))
+
+    @router.patch("/projects/{project_id}/workspace", dependencies=json_body)
+    async def configure_binding(
+        request: Request, project_id: str, body: _WorkspaceBody
+    ) -> dict | None:
+        binding = await _command(
+            _runtime(request).configure_workspace(
+                project_id, body.mount_id, body.mode, body.expected_revision, folder=body.folder
+            )
+        )
+        return _binding_view(binding)
+
+    @router.get("/chats")
+    async def list_chats(request: Request, project_id: str | None = None) -> list[dict]:
+        runtime = _runtime(request)
+        if project_id is not None and await runtime.store.get_project(project_id) is None:
+            raise HTTPException(404, "Project not found.")
+        return [_chat_view(chat) for chat in await runtime.store.list_chats(project_id)]
+
+    @router.post("/chats", status_code=201, dependencies=json_body)
+    async def create_chat(request: Request, body: _ChatBody) -> dict:
+        chat = await _command(
+            _runtime(request).store.create_chat(body.project_id, body.title.strip() or "New chat")
+        )
+        return _chat_view(chat)
+
+    @router.get("/chats/{chat_id}")
+    async def read_chat(request: Request, chat_id: str) -> dict:
+        return await _snapshot(_runtime(request), chat_id)
+
+    @router.get("/chats/{chat_id}/events")
+    async def stream_chat(request: Request, chat_id: str) -> StreamingResponse:
+        runtime = _runtime(request)
+        await _chat(runtime, chat_id)
+        return StreamingResponse(
+            _events(runtime, chat_id),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @router.get("/chats/{chat_id}/runs/{run_id}/screenshots/{screenshot_id}")
+    async def read_screenshot(
+        request: Request, chat_id: str, run_id: str, screenshot_id: str
+    ) -> Response:
+        runtime = _runtime(request)
+        png = await _command(runtime.store.read_screenshot(chat_id, run_id, screenshot_id))
+        if png is None:
+            raise HTTPException(404, "Screenshot not found in this run.")
+        return Response(
+            png,
+            media_type=SCREENSHOT_MIME,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+            },
+        )
+
+    @router.get("/chats/{chat_id}/sources/{source_id}")
+    async def read_source(
+        request: Request, chat_id: str, source_id: str, revision: int | None = None,
+        cursor: str | None = None,
+    ) -> dict:
+        runtime = _runtime(request)
+        scope = await _command(runtime.store.history_scope(chat_id))
+        return await _command(runtime.history.read(scope, source_id, cursor, revision))
+
+    @router.patch("/chats/{chat_id}/sources/{source_id}", status_code=204, dependencies=json_body)
+    async def change_source(
+        request: Request, chat_id: str, source_id: str, body: _SourceBody
+    ) -> Response:
+        await _command(_runtime(request).change_history_source(
+            chat_id, source_id, body.revision, replacement=body.replacement,
+        ))
+        return Response(status_code=204)
+
+    @router.post("/chats/{chat_id}/messages", status_code=202, dependencies=json_body)
+    async def submit_message(request: Request, chat_id: str, body: _MessageBody) -> dict:
+        runtime = _runtime(request)
+        return _ack(
+            await _command(runtime.submit(
+                chat_id, body.text, body.model_key, body.submission_id, windows_task=body.windows_task,
+            ))
+        )
+
+    @router.post("/chats/{chat_id}/runs/{run_id}/stop")
+    async def stop_run(request: Request, chat_id: str, run_id: str) -> dict:
+        runtime = _runtime(request)
+        await _run(runtime, chat_id, run_id)
+        return _ack(await _command(runtime.stop(run_id)))
+
+    @router.post("/chats/{chat_id}/runs/{run_id}/resume")
+    async def resume_run(request: Request, chat_id: str, run_id: str) -> dict:
+        runtime = _runtime(request)
+        await _run(runtime, chat_id, run_id)
+        return _ack(await _command(runtime.resume(run_id)))
+
+    @router.post("/chats/{chat_id}/runs/{run_id}/decisions", dependencies=json_body)
+    async def decide_run(request: Request, chat_id: str, run_id: str, body: _DecisionBody) -> dict:
+        runtime = _runtime(request)
+        await _run(runtime, chat_id, run_id)
+        return _ack(
+            await _command(
+                runtime.decide(
+                    run_id, body.review_token, body.decisions, decision_id=body.decision_id
+                )
+            )
+        )
+
+    @router.delete("/chats/{chat_id}", status_code=204)
+    async def delete_chat(request: Request, chat_id: str) -> Response:
+        await _command(_runtime(request).delete_chat(chat_id))
+        return Response(status_code=204)
+
+    app.include_router(router)

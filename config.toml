@@ -1,0 +1,104 @@
+# Non-secret configuration. Credentials are read from the named environment variable.
+[app]
+name = "AXIOM"
+host = "127.0.0.1"
+port = 7860
+default_model = "flash"
+
+# Response style for new turns. Set adaptive = false for the baseline voice only.
+[personality]
+enabled = true
+adaptive = true
+address_name = "Abhi"
+
+[provider]
+api_base = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+
+# Capabilities checked against DeepSeek documentation on 2026-11-06.
+[models.flash]
+label = "DeepSeek Flash"
+model = "deepseek/deepseek-flash"
+supports_vision = true
+thinking = "enabled"
+reasoning_effort = "high"
+
+[models.pro]
+label = "DeepSeek Pro"
+model = "deepseek/deepseek-v4-pro"
+supports_vision = false
+thinking = "enabled"
+reasoning_effort = "high"
+
+# MCP connections open for a run when enabled. List exact upstream observation
+# tools under `tools` before enabling a server. HTTP bearer_token_env names an
+# environment variable. Stdio takes command, args, optional cwd and an env table
+# mapping child variable names to parent variable names.
+[mcp.windows]
+enabled = false
+transport = "streamable_http"
+url = "http://host.docker.internal:8000/mcp"
+bearer_token_env = "AXIOM_WINDOWS_MCP_TOKEN"
+tools = [
+  "ControlStatus", "DisplayInventory", "ObserveWindows", "CaptureWindow",
+  "ReviewNotepad", "InsertNotepad",
+  "CancelNotepad", "OpenNotepad", "InspectNotepad",
+  "App", "Click", "Clipboard", "FileSystem", "Move", "MultiEdit", "MultiSelect",
+  "Notification", "PowerShell", "Process", "Registry", "Scrape", "Screenshot",
+  "Scroll", "Shortcut", "Snapshot", "Type", "Wait", "WaitFor",
+  "PrepareWindowsAction", "ApplyWindowsAction", "CancelWindowsAction",
+]
+
+[mcp.browser]
+enabled = false
+transport = "streamable_http"
+url = "http://browser:8931/mcp"
+tools = [
+  "browser_navigate", "browser_snapshot", "browser_console_messages", "browser_take_screenshot",
+  "browser_click", "browser_select_option", "browser_fill_form", "browser_press_key", "browser_resize",
+]
+connect_timeout_seconds = 10
+
+# The workflow owns these tools. AXIOM exposes search_wikipedia to the model.
+[mcp.wikipedia]
+enabled = false
+transport = "streamable_http"
+url = "http://wikipedia-browser:8931/mcp"
+tools = [
+  "browser_navigate", "browser_snapshot", "browser_fill_form", "browser_click",
+  "browser_take_screenshot",
+]
+connect_timeout_seconds = 10
+
+# Public information tools use AXIOM's Python environment over stdio.
+[mcp.serper]
+enabled = false
+transport = "stdio"
+command = "python"
+args = ["-m", "axiom.web_connector", "serper"]
+tools = ["web_search_tool", "news_tool"]
+connect_timeout_seconds = 12
+
+[mcp.public-web]
+enabled = false
+transport = "stdio"
+command = "python"
+args = ["-m", "axiom.web_connector", "public"]
+tools = ["web_scraper_tool", "weather_tool"]
+connect_timeout_seconds = 12
+
+[mcp.google]
+enabled = false
+transport = "stdio"
+command = "python"
+args = ["-m", "axiom.google_connector"]
+tools = ["email_tool", "calendar_tool"]
+connect_timeout_seconds = 12
+
+# The native picker runs in the signed-in Windows session. Compose supplies
+# the Docker Desktop address. The token comes from AXIOM_WINDOWS_TOKEN.
+[windows_connector]
+url = "http://127.0.0.1:8788"
+
+# Add host-specific project mappings here and matching bind mounts to a local
+# Compose override. Keep personal paths out of the public repository.

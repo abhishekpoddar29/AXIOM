@@ -1,0 +1,12 @@
+# Copy this file to a private local override and replace the example path.
+# Add a matching [[projects]] host_path/container_path pair to config.toml.
+# Opt in with -f compose.yaml -f compose.projects.local.yaml.
+services:
+  axiom:
+    volumes:
+      - type: bind
+        source: "C:/path/to/your/project-folder"
+        target: /project/local
+        read_only: false
+        bind:
+          create_host_path: false

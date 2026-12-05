@@ -1,0 +1,296 @@
+/* AXIOM's local design tokens. No remote fonts, animation loop or canvas. */
+.gradio-container {
+  --axiom-accent: #7a1c1c;
+  --axiom-accent-hover: #982b2b;
+  --axiom-accent-soft: #291719;
+  --axiom-background: #100e10;
+  --axiom-panel: #171316;
+  --axiom-raised: #21191d;
+  --axiom-border: #3c2c32;
+  --axiom-text: #f1e9e5;
+  --axiom-muted: #b9a7ac;
+  --axiom-highlight: #e9aaa1;
+  --axiom-focus: #dc968c;
+  color-scheme: dark;
+  background: var(--axiom-background) !important;
+  color: var(--axiom-text);
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  padding: 0 !important;
+  max-width: none !important;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+body { margin: 0; background: #100e10; }
+.gradio-container > .main { padding-top: 0 !important; padding-bottom: 0 !important; }
+.gradio-container main.contain {
+  height: 100dvh;
+  min-height: 0 !important;
+  overflow: hidden;
+}
+.gradio-container main.contain > .wrap { min-height: 0; flex: 1 1 0; }
+
+/* The native sidebars retain Gradio's own responsive collapse behavior. */
+#axiom-nav, #axiom-activity {
+  background: var(--axiom-panel);
+  border-color: var(--axiom-border);
+}
+
+#axiom-nav { padding: 24px 16px; }
+#axiom-activity { padding: 24px 20px; }
+#axiom-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  gap: 0;
+  overflow: hidden;
+}
+
+#axiom-brand {
+  padding: 4px 10px 24px;
+  border-bottom: 1px solid var(--axiom-border);
+  margin-bottom: 18px;
+}
+
+#axiom-brand h1 {
+  margin: 0;
+  font-size: 23px;
+  font-weight: 650;
+  letter-spacing: .23em;
+  color: var(--axiom-text);
+}
+
+#axiom-brand p {
+  color: var(--axiom-muted);
+  font-size: 11px;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  margin-top: 7px;
+}
+
+#axiom-projects, #axiom-chats { margin-top: 16px; }
+#axiom-chats { border: 0; background: transparent; }
+#axiom-chats > .wrap { gap: 6px; }
+#axiom-chats label {
+  width: 100%;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  padding: 11px 12px;
+  color: var(--axiom-muted);
+  overflow-wrap: anywhere;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+#axiom-chats label:hover { background: var(--axiom-raised); }
+#axiom-chats label:has(input:checked) {
+  color: var(--axiom-text);
+  border-color: #62343a;
+  background: linear-gradient(105deg, #361c22, #21171c);
+  box-shadow: inset 3px 0 var(--axiom-accent-hover);
+}
+#axiom-chats input[type="radio"] { accent-color: var(--axiom-accent-hover); }
+
+#axiom-create-project, #axiom-create-chat { margin-top: 14px; }
+
+#axiom-header {
+  height: 30px;
+  min-height: 30px;
+  padding: 3px 16px;
+  gap: 12px;
+  border-bottom: 1px solid var(--axiom-border);
+  background: linear-gradient(110deg, #25151a, #141114 65%);
+  align-items: center;
+  flex: 0 0 auto !important;
+}
+
+#axiom-project-label {
+  color: var(--axiom-highlight);
+  font: 11px/1.7 "Cascadia Code", Consolas, monospace;
+  letter-spacing: .12em;
+}
+#axiom-chat-title { color: var(--axiom-text); }
+#axiom-chat-title, #axiom-project-label { border: 0; background: transparent; }
+#axiom-chat-title, #axiom-project-label { min-height: 0; padding: 0; }
+#axiom-chat-title textarea, #axiom-project-label textarea,
+#axiom-chat-title input, #axiom-project-label input {
+  height: 23px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--axiom-text);
+}
+#axiom-chat-title textarea, #axiom-chat-title input {
+  font-size: 16px;
+  font-weight: 550;
+  line-height: 1.3;
+}
+#axiom-project-label textarea, #axiom-project-label input {
+  font: 11px/1.7 "Cascadia Code", Consolas, monospace;
+  letter-spacing: .1em;
+  color: var(--axiom-highlight);
+  text-align: right;
+}
+
+#axiom-conversation {
+  flex: 1 1 0 !important;
+  height: 0;
+  border: 0;
+  border-radius: 0;
+  background: radial-gradient(ellipse at 80% 0, #7a1c1c09, transparent 55%), var(--axiom-background);
+  min-height: 0;
+}
+
+#axiom-conversation .message {
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+#axiom-conversation .user {
+  background: #2a1b20;
+  border-color: #4b3038;
+  border-radius: 14px 5px 14px 14px;
+}
+#axiom-conversation .bot {
+  background: transparent;
+  border-color: transparent;
+}
+#axiom-conversation pre {
+  border: 1px solid var(--axiom-border);
+  background: #191417;
+  border-radius: 8px;
+  max-width: 100%;
+  overflow-x: auto;
+}
+#axiom-conversation code { font-family: "Cascadia Code", Consolas, monospace; }
+#axiom-conversation a { color: #edb5ad; text-decoration: underline; }
+
+/* Native thought messages: concise disclosure row, readable expanded content. */
+#axiom-conversation .thought-group {
+  background: #1b1418;
+  border-color: #473039;
+  color: var(--axiom-muted);
+}
+#axiom-conversation .thought-group .title,
+#axiom-conversation .thought-group button { color: var(--axiom-muted); }
+/* Keep the native component/index alive without painting an empty answer row. */
+#axiom-conversation .message-row.bot-row:has([data-testid="bot"][aria-label="bot's message: "]) {
+  display: none;
+}
+
+#axiom-review {
+  flex: 0 0 auto !important;
+  max-height: 42dvh;
+  overflow: auto;
+}
+
+#axiom-composer {
+  width: auto !important;
+  min-width: 0 !important;
+  margin: 0;
+  padding: 6px 10px;
+  gap: 4px;
+  --layout-gap: 4px;
+  border: 1px solid #694047;
+  border-radius: 10px 10px 0 0;
+  background: linear-gradient(120deg, #24191f, #1b1519);
+  box-shadow: 0 5px 24px #0002;
+  flex: 0 0 auto !important;
+}
+#axiom-prompt { border: 0; background: transparent; box-shadow: none; }
+#axiom-prompt textarea {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 2px 4px;
+  min-height: 28px;
+  max-height: 100px;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--axiom-text);
+}
+#axiom-prompt textarea::placeholder { color: var(--axiom-muted); }
+#axiom-model {
+  background: transparent;
+  flex: 0 0 150px !important;
+  width: 150px !important;
+  min-width: 0 !important;
+  max-width: 150px;
+  border: 0;
+  padding: 0;
+  box-shadow: none;
+}
+#axiom-model label { font-size: 11px; color: var(--axiom-muted); }
+#axiom-model [data-testid="block-info"] { font-size: 11px; color: var(--axiom-muted); }
+#axiom-model .wrap { background: #21171c; border-color: #4d343c; }
+#axiom-model input { font-size: 12px; }
+#axiom-composer-actions { align-items: center; gap: 6px; }
+
+#axiom-send {
+  color: #fff3ee;
+  background: var(--axiom-accent);
+  border: 1px solid #a14c47;
+  font-weight: 600;
+  min-width: 72px;
+}
+#axiom-send, #axiom-stop, #axiom-resume {
+  height: 32px;
+  min-height: 32px;
+  padding: 4px 12px;
+  align-self: center;
+}
+#axiom-send:hover:enabled { background: var(--axiom-accent-hover); }
+#axiom-stop, #axiom-resume { border-color: #694047; background: #2d1c23; }
+#axiom-resume { color: #f0c8a7; }
+#axiom-send:disabled, #axiom-stop:disabled, #axiom-resume:disabled { opacity: .5; }
+
+#axiom-status {
+  padding: 0;
+  min-width: 0 !important;
+  border: 0;
+  color: var(--axiom-muted);
+  font-size: 12px;
+  background: transparent;
+}
+#axiom-status textarea, #axiom-status input {
+  height: 24px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--axiom-muted);
+  box-shadow: none;
+  font-size: 12px;
+}
+#axiom-run-detail, #axiom-usage { color: var(--axiom-muted); font-size: 13px; }
+#axiom-activity h2 { font-size: 17px; color: var(--axiom-text); }
+#axiom-activity h3 { font-size: 12px; letter-spacing: .08em; color: var(--axiom-highlight); }
+#axiom-run-select, #axiom-diagnostics { margin-top: 18px; }
+
+.gradio-container :is(button, a, input, textarea, select, summary):focus-visible {
+  outline: 2px solid var(--axiom-focus);
+  outline-offset: 3px;
+}
+
+@media (max-width: 768px) {
+  #axiom-header { padding: 3px 10px; gap: 8px; }
+  #axiom-chat-title textarea, #axiom-chat-title input { font-size: 14px; }
+  #axiom-composer { margin: 0; padding: 6px 8px; }
+  #axiom-status { padding: 0; }
+  #axiom-conversation .message { font-size: 14px; }
+  #axiom-prompt textarea { font-size: 16px; }
+}
+@media (max-width: 480px) {
+  #axiom-status { flex-basis: 100% !important; order: 1; }
+}
+@media (pointer: coarse) {
+  #axiom-send, #axiom-stop, #axiom-resume, #axiom-chats label { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #axiom-chats label { transition: none; }
+}

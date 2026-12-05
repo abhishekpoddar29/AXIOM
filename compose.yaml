@@ -1,0 +1,81 @@
+name: axiom
+
+services:
+  axiom:
+    build:
+      context: .
+      target: runtime
+    init: true
+    user: "10001:10001"
+    stop_grace_period: 30s
+    ports:
+      - "127.0.0.1:7860:7860"
+    environment:
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      AXIOM_WEB_ENABLED: "${AXIOM_WEB_ENABLED:-false}"
+      SERPER_API_KEY: "${SERPER_API_KEY:-}"
+      ELICIT_API_KEY: "${ELICIT_API_KEY:-}"
+      AXIOM_SEC_USER_AGENT: "${AXIOM_SEC_USER_AGENT:-}"
+      AXIOM_GOOGLE_ENABLED: "${AXIOM_GOOGLE_ENABLED:-false}"
+      AXIOM_CONFIG: /app/config.toml
+      AXIOM_DATA_DIR: /data
+      AXIOM_HOST: 0.0.0.0
+      AXIOM_PORT: "7860"
+      AXIOM_USE_GRADIO: "${AXIOM_USE_GRADIO:-0}"
+      AXIOM_WINDOWS_URL: "${AXIOM_WINDOWS_URL:-http://host.docker.internal:8788}"
+      AXIOM_WINDOWS_TOKEN: "${AXIOM_WINDOWS_TOKEN:-}"
+      GRADIO_ANALYTICS_ENABLED: "False"
+      LANGSMITH_TRACING: "false"
+      ANONYMIZED_TELEMETRY: "false"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      DO_NOT_TRACK: "1"
+    volumes:
+      - axiom_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  axiom-test:
+    profiles:
+      - test
+    build:
+      context: .
+      target: test
+    init: true
+    user: "10001:10001"
+    stop_grace_period: 30s
+    environment:
+      DEEPSEEK_API_KEY: ""
+      AXIOM_CONFIG: /app/config.toml
+      AXIOM_DATA_DIR: /data
+      AXIOM_HOST: 0.0.0.0
+      AXIOM_PORT: "7860"
+      AXIOM_TEST_PROJECT: /fixture-project
+      RUFF_CACHE_DIR: /tmp/ruff-cache
+      GRADIO_ANALYTICS_ENABLED: "False"
+      LANGSMITH_TRACING: "false"
+      ANONYMIZED_TELEMETRY: "false"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      DO_NOT_TRACK: "1"
+    volumes:
+      - type: bind
+        source: ./tests/fixtures
+        target: /fixture-project
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /data:rw,nosuid,nodev,uid=10001,gid=10001,mode=0700
+      - /tmp:rw,nosuid,nodev,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  axiom_data:
