@@ -2,7 +2,7 @@
 
 **Draft date:** 5 November 2026, Asia/Kolkata.  
 **Deployment amendment:** 6 November 2026 — maintain the AXIOM application image and Docker Compose setup from Phase 0.  
-**Status:** Phases 0–2 implemented. Phase 1's text-chat/default-high acceptance passed on 7 November 2026, including live Flash/Pro and browser continuation after container replacement. Phase 2 was marked complete on 10 November 2026 after the user confirmed the Windows folder workflow. Phases 3–7 remain proposals. See [compatibility evidence](docs/compatibility.md) for checks and limitations.
+**Status (6 December 2026):** Phases 0–4 are complete and tested. Phase 4 includes the MCP foundation and Playwright browser lane (4A), Windows MCP connection, desktop actions and ownership/recovery (4B), and the selected research, weather, news, read-only Google, and research-skill integrations (4C). Phase 5, source-backed derived memory, is next and has not started; Phases 6–7 remain planned. See [Phase 4 implementation and acceptance](docs/Phase-4_initial_discussion.md) and [compatibility evidence](docs/compatibility.md).
 **Architecture baseline:** [AXIOM_research.md](AXIOM_research.md).  
 **Reference codebase:** [AARHA](../aarha_local/), retained intact.
 
@@ -224,16 +224,16 @@ Only one AXIOM process should own a given data directory initially. Detect a sec
 
 ## 5. Phase overview and dependencies
 
-| Phase | Delivery | Needs | User-visible improvement |
-|---|---|---|---|
-| 0 | Fresh package, maintained application container/Compose and compatibility proof. | Research baseline, Docker Desktop/Compose and selected released interfaces. | Reproducible local startup, persistent data and verified runtime seams. |
-| 1 | Durable project chat, captured model selection and run ownership. | Phase 0 runtime seam. | Chat streams, survives restart and can be stopped/reconnected. |
-| 2 | Ordinary project files, readback and actual approvals. | Phase 1 identities, saver and outcomes. | Discuss, save, retry and bind a reference reliably. |
-| 3 | Scoped exact history, source correction/deletion and continuity. | Phase 1 archive; integrates Phase 2 file/effect sources. | Recover earlier decisions within the selected project. |
-| 4 | Maintained MCP lifecycle; browser, desktop and selected domain tools. | Phase 1 lifecycle and Phase 2 access/review semantics. | Use connected capabilities with persistent sessions and meaningful failures. |
-| 5 | Source-backed LangMem derivation and restart-safe publication. | Phase 3 source lifecycle and outcome semantics. | Convenient accepted/corrected knowledge without blocking replies. |
-| 6 | Candidate editing, Docker checks, browser acceptance and verified application. | Phases 1–2; Phase 4 browser lane for web acceptance. | Build/modify real projects and apply identified checked changes. |
-| 7 | Daily-use qualification and individually selected adapters. | Relevant accepted core lanes. | Dependable operation, setup, inspection and chosen convenience features. |
+| Phase | Delivery | Needs | User-visible improvement | Current status |
+|---|---|---|---|---|
+| 0 | Fresh package, maintained application container/Compose and compatibility proof. | Research baseline, Docker Desktop/Compose and selected released interfaces. | Reproducible local startup, persistent data and verified runtime seams. | Complete and tested |
+| 1 | Durable project chat, captured model selection and run ownership. | Phase 0 runtime seam. | Chat streams, survives restart and can be stopped/reconnected. | Complete and tested |
+| 2 | Ordinary project files, readback and actual approvals. | Phase 1 identities, saver and outcomes. | Discuss, save, retry and bind a reference reliably. | Complete and tested |
+| 3 | Scoped exact history, source correction/deletion and continuity. | Phase 1 archive; integrates Phase 2 file/effect sources. | Recover earlier decisions within the selected project. | Complete and tested |
+| 4 | Maintained MCP lifecycle; browser, desktop and selected domain tools. | Phase 1 lifecycle and Phase 2 access/review semantics. | Use connected capabilities with persistent sessions and meaningful failures. | Complete and tested: 4A, 4B, 4C |
+| 5 | Source-backed LangMem derivation and restart-safe publication. | Phase 3 source lifecycle and outcome semantics. | Convenient accepted/corrected knowledge without blocking replies. | Next; not started |
+| 6 | Candidate editing, Docker checks, browser acceptance and verified application. | Phases 1–2; Phase 4 browser lane for web acceptance. | Build/modify real projects and apply identified checked changes. | Planned |
+| 7 | Daily-use qualification and individually selected adapters. | Relevant accepted core lanes. | Dependable operation, setup, inspection and chosen convenience features. | Planned |
 
 Important changes from the research document's coarse ordering:
 
@@ -495,6 +495,8 @@ The exact “discuss only”, “save this as safePaw.md”, “retry the previo
 
 ## 9. Phase 3 — exact project history and source lifecycle
 
+**Status (6 December 2026): COMPLETE and tested.** Exact project history and its source lifecycle are in place and accepted as the foundation for Phase 5 derived memory.
+
 ### Why this phase exists
 
 AXIOM needs dependable access to what was actually said and done before an extractor creates convenient summaries. Exact sources also make acceptance, corrections and later deletion enforceable.
@@ -552,6 +554,8 @@ After at least 30 unrelated turns, AXIOM retrieves the exact accepted SQLite cho
 [Scoped history](../aarha_local/src/aarha/memory/history.py), [context responsibilities](../aarha_local/src/aarha/memory/context.py), [conversation context](../aarha_local/src/aarha/memory/conversation_context.py), [shared history tests](../aarha_local/tests/integration/test_shared_project_history.py), [history model-access tests](../aarha_local/tests/unit/brain/test_history_model_access.py).
 
 ## 10. Phase 4 — MCP, browser and desktop capabilities
+
+**Status (6 December 2026): COMPLETE and tested.** Phase 4A delivered MCP discovery/lifecycle and Playwright browser observation and interaction; 4B connected Windows MCP with desktop observation, controlled input, ownership/recovery, and the full configured Windows tool catalog; 4C added the selected search, scraping, news, weather, read-only Gmail/Calendar, and DeepAgents research skills. The implementation history, test notes, setup commands, and user-run live acceptance records are in [Phase 4 implementation and acceptance](docs/Phase-4_initial_discussion.md).
 
 ### Why this phase exists
 
@@ -616,6 +620,8 @@ The configured sidecars negotiate and execute actual calls. Browser state persis
 [MCP lifecycle](../aarha_local/src/aarha/tool_gateway/mcp_client.py), [MCP gateway tests](../aarha_local/tests/integration/test_mcp_gateway.py), [domain handlers](../aarha_local/src/aarha/tool_server/tools/domain.py), [domain HTTP support](../aarha_local/src/aarha/tool_server/tools/domain_http.py), [domain tool tests](../aarha_local/tests/unit/tool_server/test_domain_tools.py), [domain MCP tests](../aarha_local/tests/integration/test_domain_mcp.py).
 
 ## 11. Phase 5 — source-backed derived memory
+
+**Status (6 December 2026): NEXT PHASE; not started.** Begin with the 5.1–5.3 schema, store setup, and candidate-extraction boundary below. Phase 3's exact source archive and correction/deletion lifecycle are available as prerequisites. Keep the existing exact-history tools usable throughout implementation.
 
 ### Why this phase exists
 
@@ -957,20 +963,20 @@ These scenarios grow with their owning phase and remain after it. Use real model
 | Real landing page | 6 | Actual supplied assets, relevant command results, browser interactions/screenshots and applied-byte evidence. |
 | Fresh setup and ordinary daily recovery | 7 | Documented launch/data/resource behaviour matches real observations. |
 
-### 16.2 Current implementation status — 10 November 2026
+### 16.2 Current implementation status — 6 December 2026
 
 | Phase | Planning status | AXIOM implementation/acceptance status |
 |---|---|---|
-| 0 | Implemented against this guide. | Local exit gate passed on 6 November; live provider gates subsequently passed in Phase 1. See [evidence](docs/compatibility.md). |
-| 1 | Implemented against this guide and [design](docs/phase-1-design.md). | Required gates passed for text chat/default-high: host/container suites, live providers, actual browser/recreation/model switch. See [evidence](docs/compatibility.md#phase-1-status--7-november-2026). |
-| 2 | Implemented against this guide and [design](docs/phase-2-design.md). | Completed on 10 November 2026 after user verification of the Windows folder workflow. |
-| 3 | Detailed proposal in this guide. | Not started. |
-| 4 | Detailed proposal in this guide. | Not started. |
-| 5 | Detailed proposal in this guide. | Not started. |
-| 6 | Detailed proposal in this guide. | Not started. |
-| 7 | Qualification and optional adapter proposals. | Not started; extensions require selection. |
+| 0 | Implemented against this guide. | Complete and tested; see [evidence](docs/compatibility.md). |
+| 1 | Implemented against this guide and [design](docs/phase-1-design.md). | Complete and tested for durable chat, providers, restart/reconnect, and model switching; see [evidence](docs/compatibility.md#phase-1-status--7-november-2026). |
+| 2 | Implemented against this guide and [design](docs/phase-2-design.md). | Complete and tested; user verified the Windows folder workflow. |
+| 3 | Implemented against this guide. | Complete and tested; scoped exact history and source lifecycle are ready for Phase 5. |
+| 4 | Implemented against this guide and [Phase 4 acceptance record](docs/Phase-4_initial_discussion.md). | Complete and tested across 4A MCP/browser, 4B Windows MCP, and 4C domain tools and research skills. |
+| 5 | Detailed implementation plan in this guide. | Next; not started. Source-backed memory, durable publication/recovery, and extraction-quality acceptance remain. |
+| 6 | Detailed implementation plan in this guide. | Planned; candidate coding, Docker checks, and verified application remain. |
+| 7 | Qualification and optional adapter proposals. | Planned; extensions require selection. |
 
-Update these statuses only with actual implementation and acceptance evidence. Existing AARHA tests/results are references, not AXIOM passes.
+Statuses through Phase 4 reflect the user's completion and testing confirmation and the implementation records linked above. Existing AARHA tests/results are references, not AXIOM passes.
 
 ## 17. Sources and verification limits
 

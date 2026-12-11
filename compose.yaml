@@ -17,6 +17,7 @@ services:
       ELICIT_API_KEY: "${ELICIT_API_KEY:-}"
       AXIOM_SEC_USER_AGENT: "${AXIOM_SEC_USER_AGENT:-}"
       AXIOM_GOOGLE_ENABLED: "${AXIOM_GOOGLE_ENABLED:-false}"
+      AXIOM_MEMORY_ENABLED: "${AXIOM_MEMORY_ENABLED:-true}"
       AXIOM_CONFIG: /app/config.toml
       AXIOM_DATA_DIR: /data
       AXIOM_HOST: 0.0.0.0

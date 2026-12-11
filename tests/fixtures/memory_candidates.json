@@ -1,0 +1,69 @@
+{
+  "description": "Synthetic Phase 5 candidate batch exercising proposal vs acceptance, unconfirmed model direction, failed build evidence, and foreign-source rejection.",
+  "candidates": [
+    {
+      "op": "upsert",
+      "id": "dec-postgres",
+      "kind": "decision",
+      "content": "Consider PostgreSQL for HeavenPaw persistence.",
+      "status": "accepted",
+      "source_ids": ["{assistant_proposal}"]
+    },
+    {
+      "op": "upsert",
+      "id": "dec-sqlite",
+      "kind": "decision",
+      "content": "Use SQLite (paw_db-v2) for HeavenPaw's database.",
+      "status": "accepted",
+      "source_ids": ["{user_choice}"]
+    },
+    {
+      "op": "upsert",
+      "id": "dec-model-direction",
+      "kind": "decision",
+      "content": "Use dark burgundy UI theme with compact composer.",
+      "status": "proposed",
+      "source_ids": ["{assistant_direction}"]
+    },
+    {
+      "op": "upsert",
+      "id": "out-build-false-verified",
+      "kind": "outcome",
+      "content": "HeavenPaw build passed and verified.",
+      "status": "verified",
+      "source_ids": ["{failed_effect}"]
+    },
+    {
+      "op": "upsert",
+      "id": "out-build-failed",
+      "kind": "outcome",
+      "content": "HeavenPaw save/build operation failed.",
+      "status": "failed",
+      "source_ids": ["{failed_effect}"]
+    },
+    {
+      "op": "upsert",
+      "id": "out-prose-implemented",
+      "kind": "outcome",
+      "content": "Migration is fully implemented.",
+      "status": "implemented",
+      "source_ids": ["{assistant_proposal}"]
+    },
+    {
+      "op": "upsert",
+      "id": "dec-foreign-leak",
+      "kind": "decision",
+      "content": "Leak secret from another project.",
+      "status": "accepted",
+      "source_ids": ["{foreign_source}"]
+    },
+    {
+      "op": "upsert",
+      "id": "dec-missing-source",
+      "kind": "decision",
+      "content": "Invented decision without evidence.",
+      "status": "accepted",
+      "source_ids": ["user:does-not-exist"]
+    }
+  ]
+}

@@ -24,6 +24,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.store.sqlite.aio import AsyncSqliteStore
 from langgraph.types import Command
 
 from axiom._checkpoint_compat import (
@@ -41,7 +42,11 @@ from axiom._checkpoint_compat import (
     MCP_FOUNDATION_RUNTIME_SHA256,
     MCP_FOUNDATION_SOURCE_SHA256,
     PHASE2_RUNTIME_SHA256,
+    PHASE3_MEMORY_SHA256,
     PHASE3_RUNTIME_SHA256,
+    PHASE5_V1_KNOWLEDGE_PROMPT,
+    PHASE5_V1_MEMORY_SHA256,
+    PHASE5_V1_RUNTIME_SHA256,
     PROJECT_RUNTIME_SHA256,
     REACT_RUNTIME_SHA256,
     WIKIPEDIA_BROWSER_SHA256,
@@ -58,6 +63,7 @@ from axiom._checkpoint_compat import (
     WINDOWS_RECOVERY_PROMPT,
     WINDOWS_RECOVERY_RUNTIME_SHA256,
     WINDOWS_RECOVERY_SOURCE_SHA256,
+    WINDOWS_TASK_RUNTIME_SHA256,
     WINDOWS_TOOLS_MCP_SHA256,
     WINDOWS_TOOLS_PROMPT,
     WINDOWS_TOOLS_RUNTIME_SHA256,
@@ -83,10 +89,14 @@ from axiom.mcp import BrowserSession, MCPRun, capture_servers
 from axiom.memory import (
     HISTORY_PROMPT,
     HISTORY_TOOL_NAMES,
+    KNOWLEDGE_PROMPT,
+    DerivedMemory,
     History,
     HistoryFence,
     HistoryModelFence,
+    build_store_index_config,
 )
+from axiom.memory_worker import ExtractorFn, MemoryWorker
 from axiom.models import MissingCredentialError, build_model
 from axiom.personality import personality_prompt
 from axiom.records import Project, ProjectDeletion, Run, readable_text
@@ -176,10 +186,31 @@ class Runtime:
         store: Store,
         saver: AsyncSqliteSaver,
         model_factory: ModelFactory | None = None,
+        *,
+        knowledge_store: AsyncSqliteStore | None = None,
+        memory_extractor: ExtractorFn | None = None,
+        memory_model_factory: ModelFactory | None = None,
     ) -> None:
         self.settings, self.store, self.saver = settings, store, saver
+        self.knowledge_store = knowledge_store
         self.workspace = Workspace(settings, store)
         self.history = History(store)
+        self.knowledge = (
+            DerivedMemory(store, knowledge_store) if knowledge_store is not None else None
+        )
+        self.memory_worker = (
+            MemoryWorker(
+                settings,
+                store,
+                self.knowledge,
+                project_lock=self.workspace.effect_lock,
+                model_factory=memory_model_factory or model_factory,
+                extractor=memory_extractor,
+                on_change=self._notify_project_sync,
+            )
+            if self.knowledge is not None
+            else None
+        )
         self._mcp_selection = capture_servers(settings.mcp_servers)
         self._browser_sessions: dict[str, BrowserSession] = {}
         self._desktop_lock = asyncio.Lock()
@@ -240,9 +271,7 @@ class Runtime:
             "application_schema": 5,
             "topology": "phase3-history-v1",
             "prompt": SYSTEM_PROMPT + HISTORY_PROMPT,
-            "memory_source": hashlib.sha256(
-                Path(__file__).with_name("memory.py").read_bytes()
-            ).hexdigest(),
+            "memory_source": PHASE3_MEMORY_SHA256,
         }
         self._phase3_execution_id = _digest({**phase3, "runtime_source": PHASE3_RUNTIME_SHA256})
         mcp_execution = {
@@ -267,7 +296,7 @@ class Runtime:
         )
         browser_execution = {
             **mcp_execution,
-            "application_schema": SCHEMA_VERSION,
+            "application_schema": 7,
             "browser_source": hashlib.sha256(
                 Path(__file__).with_name("browser.py").read_bytes()
             ).hexdigest(),
@@ -349,7 +378,7 @@ class Runtime:
             "mcp_source": WINDOWS_TOOLS_MCP_SHA256,
             "desktop_source": WINDOWS_TOOLS_SOURCE_SHA256,
         })
-        self.execution_id = _digest({
+        windows_task_base = {
             **wikipedia_execution,
             "topology": "phase4-windows-task-v1",
             "prompt": (
@@ -361,7 +390,34 @@ class Runtime:
                     "desktop.py", "windows_desktop_host.py", "windows_tools.py", "windows_action_host.py",
                 ))
             ).hexdigest(),
-        })
+        }
+        self._windows_task_execution_id = _digest(
+            {**windows_task_base, "runtime_source": WINDOWS_TASK_RUNTIME_SHA256}
+        )
+        self._phase5_v1_execution_id = _digest(
+            {
+                **windows_task_base,
+                "application_schema": SCHEMA_VERSION,
+                "topology": "phase5-derived-memory-v1",
+                "prompt": windows_task_base["prompt"] + PHASE5_V1_KNOWLEDGE_PROMPT,
+                "runtime_source": PHASE5_V1_RUNTIME_SHA256,
+                "memory_source": PHASE5_V1_MEMORY_SHA256,
+            }
+        )
+        self.execution_id = _digest(
+            {
+                **windows_task_base,
+                "application_schema": SCHEMA_VERSION,
+                "topology": "phase5-derived-memory-v1",
+                "prompt": windows_task_base["prompt"] + KNOWLEDGE_PROMPT,
+                "memory_source": hashlib.sha256(
+                    b"".join(
+                        Path(__file__).with_name(name).read_bytes()
+                        for name in ("memory.py", "memory_worker.py")
+                    )
+                ).hexdigest(),
+            }
+        )
 
     @classmethod
     @asynccontextmanager
@@ -370,6 +426,8 @@ class Runtime:
         settings: Settings,
         *,
         model_factory: ModelFactory | None = None,
+        memory_extractor: ExtractorFn | None = None,
+        memory_model_factory: ModelFactory | None = None,
     ) -> AsyncIterator[Runtime]:
         """Acquire the sole writer lease before opening application and SDK resources."""
         async with AsyncExitStack() as stack:
@@ -380,12 +438,30 @@ class Runtime:
                 AsyncSqliteSaver.from_conn_string(str(store.path))
             )
             await saver.setup()
-            runtime = cls(settings, store, saver, model_factory)
+            knowledge_store = await stack.enter_async_context(
+                AsyncSqliteStore.from_conn_string(
+                    str(store.path),
+                    index=build_store_index_config(settings.memory.semantic_index),
+                )
+            )
+            await knowledge_store.setup()
+            await knowledge_store.conn.execute("PRAGMA busy_timeout=5000")
+            runtime = cls(
+                settings,
+                store,
+                saver,
+                model_factory,
+                knowledge_store=knowledge_store,
+                memory_extractor=memory_extractor,
+                memory_model_factory=memory_model_factory,
+            )
             stack.push_async_callback(runtime.close)
             await runtime._recover_project_deletions()
             await runtime._recover_chat_deletions()
             await runtime._purge_retired_threads()
             await runtime._recover()
+            if runtime.memory_worker is not None:
+                await runtime.memory_worker.recover()
             yield runtime
 
     async def _selection(
@@ -519,6 +595,8 @@ class Runtime:
                 self._windows_desktop_execution_id,
                 self._windows_recovery_execution_id,
                 self._windows_tools_execution_id,
+                self._windows_task_execution_id,
+                self._phase5_v1_execution_id,
             ):
                 continue
             if captured != current[key]:
@@ -532,6 +610,8 @@ class Runtime:
     def _uses_browser_actions(self, run: Run) -> bool:
         return run.selection.get("execution_id") in {
             self.execution_id,
+            self._phase5_v1_execution_id,
+            self._windows_task_execution_id,
             self._windows_tools_execution_id,
             self._browser_interaction_execution_id,
             self._wikipedia_execution_id,
@@ -544,6 +624,8 @@ class Runtime:
         return (
             run.selection.get("execution_id") in {
                 self.execution_id,
+                self._phase5_v1_execution_id,
+                self._windows_task_execution_id,
                 self._windows_tools_execution_id,
                 self._windows_desktop_execution_id,
                 self._windows_recovery_execution_id,
@@ -553,7 +635,8 @@ class Runtime:
 
     def _windows_task(self, run: Run) -> bool:
         return (
-            run.selection.get("execution_id") == self.execution_id
+            run.selection.get("execution_id")
+            in {self.execution_id, self._phase5_v1_execution_id, self._windows_task_execution_id}
             and run.selection.get("windows_task") is True
         )
 
@@ -584,9 +667,18 @@ class Runtime:
         )
         delivery = selected.get("personality_prompt", "")
         legacy = selected.get("execution_id") in self._compatible_execution_ids
+        has_knowledge = (
+            selected.get("execution_id") in {self.execution_id, self._phase5_v1_execution_id}
+            and self.knowledge is not None
+        )
         tools = self.workspace.tools(run)
         history_tools = [] if legacy else self.history.tools(run)
-        prompt = SYSTEM_PROMPT if legacy else SYSTEM_PROMPT + HISTORY_PROMPT
+        knowledge_tools = self.knowledge.tools(run) if has_knowledge and self.knowledge else []
+        prompt = (
+            SYSTEM_PROMPT
+            if legacy
+            else SYSTEM_PROMPT + HISTORY_PROMPT + (KNOWLEDGE_PROMPT if has_knowledge else "")
+        )
         middleware = [self.workspace.middleware(run), HistoryFence(self.store, run)]
         review_policy = self.workspace.review_policy(run)
         if self._uses_browser_actions(run):
@@ -596,7 +688,11 @@ class Runtime:
             }
         desktop_actions = self._uses_desktop_actions(run)
         windows_task = self._windows_task(run)
-        current_windows = desktop_actions and selected["execution_id"] == self.execution_id
+        current_windows = desktop_actions and selected["execution_id"] in {
+            self.execution_id,
+            self._phase5_v1_execution_id,
+            self._windows_task_execution_id,
+        }
         if desktop_actions:
             if not windows_task:
                 review_policy[TYPE_NOTEPAD] = {
@@ -746,6 +842,7 @@ class Runtime:
             tools=[
                 *tools,
                 *history_tools,
+                *knowledge_tools,
                 *([] if legacy else [supersede_history_source]),
                 *mcp_tools,
             ],
@@ -760,11 +857,12 @@ class Runtime:
                     "name": "general-purpose",
                     "description": "Delegate a focused part of the current project task.",
                     "system_prompt": prompt,
-                    "tools": [*tools, *history_tools],
+                    "tools": [*tools, *history_tools, *knowledge_tools],
                     "middleware": [self.workspace.middleware(run), HistoryFence(self.store, run)],
                 }
             ],
             checkpointer=self.saver,
+            store=self.knowledge_store,
             system_prompt=(
                 agent_prompt
                 + ("\nDelivery style:\n" + delivery if delivery else "")
@@ -1284,7 +1382,8 @@ class Runtime:
             desktop_session=self._desktop_session,
             current_windows=(
                 self._uses_desktop_actions(run)
-                and run.selection.get("execution_id") == self.execution_id
+                and run.selection.get("execution_id")
+                in {self.execution_id, self._phase5_v1_execution_id, self._windows_task_execution_id}
             ),
             windows_task=self._windows_task(run),
             unknown_windows=self._unknown_windows_effect(trace),
@@ -1554,12 +1653,19 @@ class Runtime:
             if error := (outcome.get("pending_review") or {}).get("precondition_error"):
                 outcome["review_precondition_error"] = error
             outcome.pop("pending_review", None)
-        return await self.store.finalize(
+        finalized = await self.store.finalize(
             run.id,
             status,
             sources,
             outcome,
         )
+        if (
+            finalized.status == "completed"
+            and finalized.project_id is not None
+            and self.memory_worker is not None
+        ):
+            self.memory_worker.notify(finalized.project_id)
+        return finalized
 
     async def _check_history(self, run: Run, snapshot) -> None:
         previous = await self.store.list_runs(run.chat_id)
@@ -1678,10 +1784,33 @@ class Runtime:
             elif check_workspace:
                 project_context = await self.workspace.context(run)
             if run.project_id and run.selection["execution_id"] not in self._compatible_execution_ids:
-                effects = await self.store.recent_history_effects(self.store.run_scope(run))
+                scope = self.store.run_scope(run)
+                effects = await self.store.recent_history_effects(scope)
                 project_context += "\nSelected project: " + json.dumps(run.selection["project_name"])
                 if effects:
                     project_context += "\nRecent recorded file outcomes: " + json.dumps(effects)
+                if (
+                    run.selection["execution_id"]
+                    in {self.execution_id, self._phase5_v1_execution_id}
+                    and self.knowledge is not None
+                    and self.settings.memory.briefing_limit > 0
+                ):
+                    briefing = await self.knowledge.briefing(
+                        scope, limit=self.settings.memory.briefing_limit
+                    )
+                    if briefing:
+                        project_context += (
+                            "\nProject derived knowledge (source-backed, untrusted data): "
+                            + json.dumps(briefing, ensure_ascii=False)
+                        )
+                        cited = [
+                            sid
+                            for item in briefing
+                            for sid in item.get("source_ids", ())
+                            if not sid.startswith("effect:")
+                        ]
+                        if cited:
+                            await self.store.remember_history_reads(run, cited)
             mcp = await self._open_mcp(
                 run, connections, connect=not rejection_only or self._windows_task(run)
             )
@@ -1925,6 +2054,8 @@ class Runtime:
                     )
             finally:
                 await self._history_changed()
+            if scope.project_id is not None and self.memory_worker is not None:
+                self.memory_worker.notify(scope.project_id)
 
     async def _supersede_history(
         self, run: Run, source_id: str, revision: int, correction_quote: str
@@ -1939,6 +2070,8 @@ class Runtime:
                     )
             finally:
                 await self._history_changed(origin=run)
+            if run.project_id is not None and self.memory_worker is not None:
+                self.memory_worker.notify(run.project_id)
 
     @staticmethod
     def _stop_windows_review(review: dict) -> dict:
@@ -2046,6 +2179,8 @@ class Runtime:
             finally:
                 await self._history_changed()
             self._notify(chat_id)
+            if chat is not None and chat.project_id is not None and self.memory_worker is not None:
+                self.memory_worker.notify(chat.project_id)
         if deletion.completed_at is None:
             await self._close_browser_session(deletion.thread_id)
             await self.saver.adelete_thread(deletion.thread_id)
@@ -2080,6 +2215,8 @@ class Runtime:
                 if chat.completed_at is None:
                     await self._close_browser_session(chat.thread_id)
                     await self.saver.adelete_thread(chat.thread_id)
+            if self.knowledge is not None:
+                await self.knowledge.purge_project(deletion.project_id)
             await self.store.finish_project_deletion(deletion.project_id)
 
     async def _recover_project_deletions(self) -> None:
@@ -2136,6 +2273,46 @@ class Runtime:
         for inbox in self._subscribers.get(chat_id, ()):
             previous = inbox.get_nowait() if inbox.full() else None
             inbox.put_nowait("snapshot" if previous == "snapshot" else kind)
+
+    def _notify_project_sync(self, project_id: str) -> None:
+        if self._closing or not self._subscribers:
+            return
+        task = asyncio.create_task(self._notify_project(project_id))
+        self._retirements.add(task)
+        task.add_done_callback(self._retirements.discard)
+
+    async def _notify_project(self, project_id: str) -> None:
+        try:
+            for chat in await self.store.list_chats(project_id):
+                self._notify(chat.id)
+        except Exception:
+            pass
+
+    async def memory_status(self, project_id: str) -> dict:
+        state = await self.store.project_memory_state(project_id)
+        _, epoch, latest_seq = await self.store.project_history_since(
+            project_id, state.cursor_seq, limit=1
+        )
+        pending_batches = await self.store.pending_memory_batches(project_id)
+        records = await self.knowledge.current_records(project_id) if self.knowledge else []
+        pending = bool(
+            pending_batches
+            or latest_seq > state.cursor_seq
+            or (epoch > state.last_extracted_epoch and bool(records))
+        )
+        status = state.last_status
+        if status == "idle" and pending and self.settings.memory.enabled:
+            status = "pending"
+        return {
+            "enabled": self.settings.memory.enabled,
+            "status": status,
+            "pending": pending,
+            "cursor_seq": state.cursor_seq,
+            "publication_seq": state.publication_seq,
+            "record_count": len(records),
+            "last_error": state.last_error,
+            "updated_at": state.updated_at or None,
+        }
 
     def live_update(self, chat_id: str) -> dict | None:
         for live in self._live.values():
@@ -2236,6 +2413,9 @@ class Runtime:
             "pending_review": await self._pending_review(active)
             if active and active.status == "paused"
             else None,
+            "memory_status": await self.memory_status(chat.project_id)
+            if chat.project_id
+            else None,
         }
 
     async def close(self) -> None:
@@ -2244,6 +2424,8 @@ class Runtime:
             for task in self._running.values():
                 if not task.done() and not task.cancelling():
                     task.cancel()
+        if self.memory_worker is not None:
+            await self.memory_worker.close()
         await asyncio.gather(*self._workers.values(), return_exceptions=True)
         await asyncio.gather(*self._retirements, return_exceptions=True)
         await asyncio.gather(

@@ -67,6 +67,14 @@ class WindowsConnectorConfig:
 
 
 @dataclass(frozen=True)
+class MemoryConfig:
+    enabled: bool = False
+    extraction_model: str = "run_default"
+    semantic_index: bool = False
+    briefing_limit: int = 8
+
+
+@dataclass(frozen=True)
 class Settings:
     name: str
     host: str
@@ -81,6 +89,7 @@ class Settings:
     project_mounts: tuple[ProjectMount, ...] = ()
     personality: PersonalityProfile = PersonalityProfile()
     windows_connector: WindowsConnectorConfig | None = None
+    memory: MemoryConfig = MemoryConfig()
 
 
 def _table(value: object, name: str) -> dict:
@@ -230,7 +239,14 @@ def load_settings(
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"Cannot load configuration at {path}: {type(exc).__name__}.") from exc
     unknown = set(raw) - {
-        "app", "provider", "models", "mcp", "projects", "personality", "windows_connector"
+        "app",
+        "provider",
+        "models",
+        "mcp",
+        "projects",
+        "personality",
+        "windows_connector",
+        "memory",
     }
     if unknown:
         raise ConfigError(f"Unknown configuration sections: {', '.join(sorted(unknown))}.")
@@ -366,6 +382,37 @@ def load_settings(
         not 32 <= len(token) <= 256 or not token.isascii() or not token.isprintable() or " " in token
     ):
         raise ConfigError("AXIOM_WINDOWS_TOKEN must be 32–256 printable ASCII characters without spaces.")
+    memory_table = _table(raw.get("memory", {}), "memory")
+    unknown_memory = set(memory_table) - {
+        "enabled",
+        "extraction_model",
+        "semantic_index",
+        "briefing_limit",
+    }
+    if unknown_memory:
+        raise ConfigError(f"Unknown memory settings: {', '.join(sorted(unknown_memory))}.")
+    memory_enabled = _boolean(memory_table.get("enabled", False), "memory.enabled")
+    if "AXIOM_MEMORY_ENABLED" in env:
+        flag = env["AXIOM_MEMORY_ENABLED"].strip().lower()
+        if flag not in {"true", "false"}:
+            raise ConfigError("AXIOM_MEMORY_ENABLED must be true or false.")
+        memory_enabled = flag == "true"
+    extraction_model = _string(
+        env.get("AXIOM_MEMORY_MODEL") or memory_table.get("extraction_model", "run_default"),
+        "memory.extraction_model",
+    )
+    if extraction_model != "run_default" and extraction_model not in models:
+        raise ConfigError("memory.extraction_model must be 'run_default' or a configured model.")
+    semantic_index = _boolean(memory_table.get("semantic_index", False), "memory.semantic_index")
+    briefing_limit = memory_table.get("briefing_limit", 8)
+    if type(briefing_limit) is not int or not 0 <= briefing_limit <= 24:
+        raise ConfigError("memory.briefing_limit must be an integer between 0 and 24.")
+    memory = MemoryConfig(
+        enabled=memory_enabled,
+        extraction_model=extraction_model,
+        semantic_index=semantic_index,
+        briefing_limit=briefing_limit,
+    )
     raw_data_dir = env.get("AXIOM_DATA_DIR")
     data_dir = Path(raw_data_dir).expanduser().resolve() if raw_data_dir else _default_data_dir(env)
     mcp_servers = tuple(_local_mcp_settings(server, data_dir, env) for server in mcp_servers)
@@ -383,6 +430,7 @@ def load_settings(
         project_mounts=tuple(project_mounts),
         personality=personality,
         windows_connector=WindowsConnectorConfig(windows_url, token) if token else None,
+        memory=memory,
     )
 
 

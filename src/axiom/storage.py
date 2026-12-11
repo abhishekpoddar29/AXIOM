@@ -7,7 +7,7 @@ import errno
 import hashlib
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -21,6 +21,8 @@ from axiom.records import (
     Chat,
     ChatDeletion,
     HistoryScope,
+    MemoryBatch,
+    MemoryState,
     Project,
     ProjectDeletion,
     ReferenceBinding,
@@ -31,7 +33,7 @@ from axiom.records import (
     readable_text,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 ACTIVE_STATUSES = frozenset({"queued", "running", "interrupted", "paused"})
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 WORKSPACE_MODES = frozenset({"discussion", "readonly", "review", "edit"})
@@ -250,6 +252,45 @@ _HISTORY_DDL = (
         PRIMARY KEY(source_id,reader_run_id))""",
 )
 
+_MEMORY_DDL = (
+    """CREATE TABLE IF NOT EXISTS axiom_memory_state (
+        project_id TEXT PRIMARY KEY REFERENCES axiom_projects(id) ON DELETE CASCADE,
+        cursor_seq INTEGER NOT NULL DEFAULT 0,
+        publication_seq INTEGER NOT NULL DEFAULT 0,
+        last_extracted_epoch INTEGER NOT NULL DEFAULT 0,
+        last_status TEXT NOT NULL DEFAULT 'idle',
+        last_error TEXT,
+        updated_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS axiom_memory_batches (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES axiom_projects(id) ON DELETE CASCADE,
+        from_seq INTEGER NOT NULL,
+        to_seq INTEGER NOT NULL,
+        history_epoch INTEGER NOT NULL,
+        baseline_pub_seq INTEGER NOT NULL,
+        schema_version TEXT NOT NULL,
+        model_selection_json TEXT NOT NULL,
+        candidates_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        publication_seq INTEGER,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL)""",
+    """CREATE INDEX IF NOT EXISTS axiom_memory_batches_project
+        ON axiom_memory_batches(project_id,status,created_at)""",
+    """CREATE TABLE IF NOT EXISTS axiom_memory_index (
+        project_id TEXT NOT NULL REFERENCES axiom_projects(id) ON DELETE CASCADE,
+        logical_id TEXT NOT NULL,
+        batch_id TEXT NOT NULL REFERENCES axiom_memory_batches(id) ON DELETE CASCADE,
+        store_key TEXT NOT NULL,
+        publication_seq INTEGER NOT NULL,
+        tombstone INTEGER NOT NULL DEFAULT 0,
+        source_refs_json TEXT NOT NULL,
+        PRIMARY KEY(project_id,logical_id))""",
+    """CREATE INDEX IF NOT EXISTS axiom_memory_index_pub
+        ON axiom_memory_index(project_id,publication_seq DESC)""",
+)
+
 
 class Store:
     """Serialize short application transactions on one connection; never invoke a graph here."""
@@ -274,7 +315,7 @@ class Store:
             async with store._transaction():
                 await store._execute(_DDL[0])
                 row = await store._one("SELECT version FROM axiom_schema_version WHERE singleton=1")
-                if row is not None and row["version"] not in {1, 2, 3, 4, 5, 6, SCHEMA_VERSION}:
+                if row is not None and row["version"] not in {1, 2, 3, 4, 5, 6, 7, SCHEMA_VERSION}:
                     raise SchemaVersionError(
                         f"Unsupported AXIOM schema {row['version']}; this build supports {SCHEMA_VERSION}."
                     )
@@ -291,6 +332,8 @@ class Store:
                 await store._execute(_CHAT_DELETIONS_DDL)
                 await store._execute(_PROJECT_DELETIONS_DDL)
                 for statement in _HISTORY_DDL:
+                    await store._execute(statement)
+                for statement in _MEMORY_DDL:
                     await store._execute(statement)
                 if row is None:
                     await store._execute(
@@ -589,6 +632,15 @@ class Store:
             await self._execute("DELETE FROM axiom_sources WHERE project_id=?", (project_id,))
             await self._execute("DELETE FROM axiom_runs WHERE project_id=?", (project_id,))
             await self._execute("DELETE FROM axiom_chats WHERE project_id=?", (project_id,))
+            await self._execute(
+                "DELETE FROM axiom_memory_index WHERE project_id=?", (project_id,)
+            )
+            await self._execute(
+                "DELETE FROM axiom_memory_batches WHERE project_id=?", (project_id,)
+            )
+            await self._execute(
+                "DELETE FROM axiom_memory_state WHERE project_id=?", (project_id,)
+            )
             await self._execute(
                 "DELETE FROM axiom_workspace_bindings WHERE project_id=?", (project_id,)
             )
@@ -1045,6 +1097,10 @@ class Store:
         async with self._lock:
             await self._check_history_scope(self.run_scope(run))
 
+    async def check_history_scope(self, scope: HistoryScope) -> None:
+        async with self._lock:
+            await self._check_history_scope(scope)
+
     @staticmethod
     def _history_filter(scope: HistoryScope) -> tuple[str, tuple]:
         membership = "h.project_id=?" if scope.project_id is not None else "h.chat_id=?"
@@ -1217,6 +1273,12 @@ class Store:
                 "UPDATE axiom_runs SET status='completed',outcome_json=? WHERE id=?",
                 (_json({"reason": "history_superseded", "unfinished": False}), correction.id),
             )
+        if project:
+            await self._execute(
+                """UPDATE axiom_memory_state SET last_status='pending',updated_at=?
+                    WHERE project_id=?""",
+                (_now(), scope_id),
+            )
 
     async def retired_threads(self) -> list[tuple[str, str]]:
         async with self._lock:
@@ -1274,6 +1336,17 @@ class Store:
                     "UPDATE axiom_history SET body=?,revision=revision+1 WHERE archive_id=?",
                     (replacement, source_id),
                 )
+                if scope.project_id is not None:
+                    edited = await self._one(
+                        "SELECT seq FROM axiom_history WHERE archive_id=?", (source_id,)
+                    )
+                    if edited is not None:
+                        await self._execute(
+                            """UPDATE axiom_memory_state
+                                SET cursor_seq=MIN(cursor_seq, ?),updated_at=?
+                                WHERE project_id=?""",
+                            (max(0, int(edited["seq"]) - 1), _now(), scope.project_id),
+                        )
             await self._bump_revision(row["chat_id"], scope.project_id, 1)
             await self._invalidate_history(scope)
 
@@ -1726,3 +1799,406 @@ class Store:
             )
             await self._index_effect(await self._visible_operation(operation.id))
             return reference
+
+    @staticmethod
+    def _memory_state(row: aiosqlite.Row) -> MemoryState:
+        return MemoryState(
+            project_id=row["project_id"],
+            cursor_seq=int(row["cursor_seq"]),
+            publication_seq=int(row["publication_seq"]),
+            last_extracted_epoch=int(row["last_extracted_epoch"]),
+            last_status=row["last_status"],
+            last_error=row["last_error"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _memory_batch(row: aiosqlite.Row) -> MemoryBatch:
+        return MemoryBatch(
+            id=row["id"],
+            project_id=row["project_id"],
+            from_seq=int(row["from_seq"]),
+            to_seq=int(row["to_seq"]),
+            history_epoch=int(row["history_epoch"]),
+            baseline_pub_seq=int(row["baseline_pub_seq"]),
+            schema_version=row["schema_version"],
+            model_selection=json.loads(row["model_selection_json"]),
+            candidates=tuple(json.loads(row["candidates_json"])),
+            status=row["status"],
+            publication_seq=int(row["publication_seq"]) if row["publication_seq"] is not None else None,
+            error=row["error"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    async def _project_epoch(self, project_id: str) -> int:
+        row = await self._one(
+            "SELECT epoch FROM axiom_history_epochs WHERE kind='project' AND scope_id=?",
+            (project_id,),
+        )
+        return int(row["epoch"]) if row is not None else 0
+
+    async def _project_memory_state(self, project_id: str) -> MemoryState:
+        row = await self._one(
+            "SELECT * FROM axiom_memory_state WHERE project_id=?", (project_id,)
+        )
+        if row is not None:
+            return self._memory_state(row)
+        return MemoryState(project_id, 0, 0, 0, "idle", None, "")
+
+    @staticmethod
+    def _project_history_where() -> str:
+        return (
+            "h.project_id=? AND ("
+            "h.chat_id NOT IN (SELECT chat_id FROM axiom_chat_deletions) "
+            "OR (h.kind='effect' AND h.status IN ('written','verified','bound','unknown'))"
+            ")"
+        )
+
+    async def project_history_epoch(self, project_id: str) -> int:
+        async with self._lock:
+            self._check_open()
+            return await self._project_epoch(project_id)
+
+    async def project_memory_state(self, project_id: str) -> MemoryState:
+        async with self._lock:
+            self._check_open()
+            return await self._project_memory_state(project_id)
+
+    async def set_memory_status(
+        self, project_id: str, status: str, *, error: str | None = None
+    ) -> MemoryState | None:
+        if status not in {"idle", "pending", "running", "error"}:
+            raise ValueError("Unsupported memory worker status.")
+        async with self._transaction():
+            if await self._visible_project(project_id) is None:
+                return None
+            stamp = _now()
+            await self._execute(
+                """INSERT INTO axiom_memory_state(
+                    project_id,cursor_seq,publication_seq,last_extracted_epoch,
+                    last_status,last_error,updated_at
+                ) VALUES (?,0,0,0,?,?,?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    last_status=excluded.last_status,
+                    last_error=excluded.last_error,
+                    updated_at=excluded.updated_at""",
+                (project_id, status, error, stamp),
+            )
+            return await self._project_memory_state(project_id)
+
+    async def project_history_since(
+        self, project_id: str, after_seq: int, *, limit: int = 64
+    ) -> tuple[list[dict], int, int]:
+        async with self._lock:
+            self._check_open()
+            if await self._visible_project(project_id) is None:
+                return [], 0, after_seq
+            epoch = await self._project_epoch(project_id)
+            where = self._project_history_where()
+            rows = await self._all(
+                f"""SELECT h.* FROM axiom_history h
+                    WHERE {where} AND h.seq>?
+                    ORDER BY h.seq ASC LIMIT ?""",
+                (project_id, after_seq, limit),
+            )
+            latest_row = await self._one(
+                f"SELECT MAX(h.seq) AS latest FROM axiom_history h WHERE {where}",
+                (project_id,),
+            )
+            latest = int(latest_row["latest"]) if latest_row and latest_row["latest"] is not None else after_seq
+            return [dict(row) for row in rows], epoch, latest
+
+    async def project_latest_run_selection(self, project_id: str) -> dict | None:
+        async with self._lock:
+            self._check_open()
+            row = await self._one(
+                """SELECT selection_json FROM axiom_runs
+                    WHERE project_id=? AND status='completed'
+                    AND chat_id NOT IN (SELECT chat_id FROM axiom_chat_deletions)
+                    ORDER BY created_at DESC, source_order DESC LIMIT 1""",
+                (project_id,),
+            )
+            return json.loads(row["selection_json"]) if row is not None else None
+
+    async def project_history_by_ids(
+        self, project_id: str, source_ids: Iterable[str]
+    ) -> dict[str, dict]:
+        ids = list(dict.fromkeys(sid for sid in source_ids if isinstance(sid, str) and sid))
+        if not ids:
+            return {}
+        async with self._lock:
+            self._check_open()
+            if await self._visible_project(project_id) is None:
+                return {}
+            placeholders = ",".join("?" for _ in ids)
+            where = self._project_history_where()
+            rows = await self._all(
+                f"""SELECT h.* FROM axiom_history h
+                    WHERE {where} AND h.source_id IN ({placeholders})""",
+                (project_id, *ids),
+            )
+            return {row["source_id"]: dict(row) for row in rows}
+
+    async def memory_projects_needing_work(self) -> list[str]:
+        async with self._lock:
+            self._check_open()
+            rows = await self._all(
+                """SELECT p.id FROM axiom_projects p
+                    LEFT JOIN axiom_memory_state s ON s.project_id=p.id
+                    LEFT JOIN axiom_history_epochs e ON e.kind='project' AND e.scope_id=p.id
+                    WHERE p.id NOT IN (SELECT project_id FROM axiom_project_deletions)
+                    AND (
+                        EXISTS (
+                            SELECT 1 FROM axiom_memory_batches b
+                            WHERE b.project_id=p.id AND b.status='prepared'
+                        )
+                        OR COALESCE((
+                            SELECT MAX(h.seq) FROM axiom_history h
+                            WHERE h.project_id=p.id AND (
+                                h.chat_id NOT IN (SELECT chat_id FROM axiom_chat_deletions)
+                                OR (h.kind='effect' AND h.status IN ('written','verified','bound','unknown'))
+                            )
+                        ), 0) > COALESCE(s.cursor_seq, 0)
+                        OR (
+                            COALESCE(e.epoch, 0) > COALESCE(s.last_extracted_epoch, 0)
+                            AND EXISTS (
+                                SELECT 1 FROM axiom_memory_index idx WHERE idx.project_id=p.id
+                            )
+                        )
+                    )
+                    ORDER BY p.created_at, p.id"""
+            )
+            return [row["id"] for row in rows]
+
+    async def pending_memory_batches(self, project_id: str | None = None) -> list[MemoryBatch]:
+        async with self._lock:
+            self._check_open()
+            if project_id is None:
+                rows = await self._all(
+                    """SELECT * FROM axiom_memory_batches
+                        WHERE status='prepared'
+                        AND project_id NOT IN (SELECT project_id FROM axiom_project_deletions)
+                        ORDER BY created_at ASC, id ASC"""
+                )
+            else:
+                rows = await self._all(
+                    """SELECT * FROM axiom_memory_batches
+                        WHERE project_id=? AND status='prepared'
+                        AND project_id NOT IN (SELECT project_id FROM axiom_project_deletions)
+                        ORDER BY created_at ASC, id ASC""",
+                    (project_id,),
+                )
+            return [self._memory_batch(row) for row in rows]
+
+    async def get_memory_batch(self, batch_id: str) -> MemoryBatch | None:
+        async with self._lock:
+            self._check_open()
+            row = await self._one(
+                "SELECT * FROM axiom_memory_batches WHERE id=?", (batch_id,)
+            )
+            return self._memory_batch(row) if row is not None else None
+
+    async def save_prepared_memory_batch(self, batch: MemoryBatch) -> MemoryBatch:
+        """Persist the exact validated candidate batch BEFORE the first AsyncSqliteStore write."""
+        model_json = _json(batch.model_selection)
+        candidates_json = _json(list(batch.candidates))
+        async with self._transaction():
+            if await self._visible_project(batch.project_id) is None:
+                raise StaleHistoryError("Project is no longer visible for memory publication.")
+            existing = await self._one(
+                "SELECT * FROM axiom_memory_batches WHERE id=?", (batch.id,)
+            )
+            if existing is not None:
+                if (
+                    existing["project_id"] == batch.project_id
+                    and existing["candidates_json"] == candidates_json
+                    and existing["history_epoch"] == batch.history_epoch
+                    and existing["baseline_pub_seq"] == batch.baseline_pub_seq
+                ):
+                    return self._memory_batch(existing)
+                raise ConflictError("Memory batch identity was reused for different candidates.")
+            current_epoch = await self._project_epoch(batch.project_id)
+            state = await self._project_memory_state(batch.project_id)
+            if current_epoch != batch.history_epoch or state.publication_seq != batch.baseline_pub_seq:
+                raise StaleHistoryError("Project memory state changed before preparing this batch.")
+            stamp = batch.created_at or _now()
+            await self._execute(
+                """INSERT INTO axiom_memory_batches(
+                    id,project_id,from_seq,to_seq,history_epoch,baseline_pub_seq,
+                    schema_version,model_selection_json,candidates_json,status,
+                    publication_seq,error,created_at,updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,'prepared',NULL,NULL,?,?)""",
+                (
+                    batch.id,
+                    batch.project_id,
+                    batch.from_seq,
+                    batch.to_seq,
+                    batch.history_epoch,
+                    batch.baseline_pub_seq,
+                    batch.schema_version,
+                    model_json,
+                    candidates_json,
+                    stamp,
+                    stamp,
+                ),
+            )
+            saved = await self._one("SELECT * FROM axiom_memory_batches WHERE id=?", (batch.id,))
+            assert saved is not None
+            return self._memory_batch(saved)
+
+    async def publish_memory_batch(self, batch_id: str) -> tuple[MemoryBatch, bool]:
+        """Atomically verify fences, allocate publication sequence, update index and advance cursor."""
+        stale_reason: str | None = None
+        async with self._transaction():
+            row = await self._one(
+                "SELECT * FROM axiom_memory_batches WHERE id=?", (batch_id,)
+            )
+            if row is None:
+                raise StorageError("Memory batch not found.")
+            batch = self._memory_batch(row)
+            if batch.status == "published":
+                return batch, False
+            if batch.status != "prepared":
+                raise ConflictError(f"Memory batch {batch.id} cannot publish from status {batch.status}.")
+            stamp = _now()
+            if await self._visible_project(batch.project_id) is None:
+                stale_reason = "Project was deleted before memory publication."
+            else:
+                current_epoch = await self._project_epoch(batch.project_id)
+                state = await self._project_memory_state(batch.project_id)
+                if (
+                    current_epoch != batch.history_epoch
+                    or state.publication_seq != batch.baseline_pub_seq
+                ):
+                    stale_reason = "Project history epoch or publication baseline changed before commit."
+                else:
+                    # Verify every non-delete candidate's cited source revisions are still current.
+                    needed_ids = {
+                        sid
+                        for item in batch.candidates
+                        if item.get("op") != "delete"
+                        for sid in item.get("source_revisions", {})
+                    }
+                    if needed_ids:
+                        placeholders = ",".join("?" for _ in needed_ids)
+                        where = self._project_history_where()
+                        found_rows = await self._all(
+                            f"""SELECT h.source_id,h.revision,h.superseded_by FROM axiom_history h
+                                WHERE {where} AND h.source_id IN ({placeholders})""",
+                            (batch.project_id, *needed_ids),
+                        )
+                        by_id = {r["source_id"]: r for r in found_rows}
+                        for item in batch.candidates:
+                            if item.get("op") == "delete":
+                                continue
+                            for sid, expected_rev in item.get("source_revisions", {}).items():
+                                current_src = by_id.get(sid)
+                                if current_src is None or int(current_src["revision"]) != int(expected_rev):
+                                    stale_reason = f"Cited source {sid} changed or was deleted."
+                                    break
+                                if (
+                                    item.get("status") == "accepted"
+                                    and current_src["superseded_by"] is not None
+                                ):
+                                    stale_reason = f"Cited source {sid} was superseded."
+                                    break
+                            if stale_reason:
+                                break
+            if stale_reason is not None:
+                await self._execute(
+                    "UPDATE axiom_memory_batches SET status='invalidated',error=?,updated_at=? WHERE id=?",
+                    (stale_reason, stamp, batch.id),
+                )
+            else:
+                new_pub_seq = state.publication_seq + 1 if batch.candidates else state.publication_seq
+                for item in batch.candidates:
+                    logical_id = item["id"]
+                    store_key = f"{logical_id}:{batch.id}"
+                    tombstone = 1 if item.get("op") == "delete" else 0
+                    source_refs = _json(item.get("source_revisions", {}))
+                    await self._execute(
+                        """INSERT INTO axiom_memory_index(
+                            project_id,logical_id,batch_id,store_key,
+                            publication_seq,tombstone,source_refs_json
+                        ) VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(project_id,logical_id) DO UPDATE SET
+                            batch_id=excluded.batch_id,
+                            store_key=excluded.store_key,
+                            publication_seq=excluded.publication_seq,
+                            tombstone=excluded.tombstone,
+                            source_refs_json=excluded.source_refs_json""",
+                        (
+                            batch.project_id,
+                            logical_id,
+                            batch.id,
+                            store_key,
+                            new_pub_seq,
+                            tombstone,
+                            source_refs,
+                        ),
+                    )
+                await self._execute(
+                    """UPDATE axiom_memory_batches
+                        SET status='published',publication_seq=?,error=NULL,updated_at=?
+                        WHERE id=?""",
+                    (new_pub_seq, stamp, batch.id),
+                )
+                await self._execute(
+                    """INSERT INTO axiom_memory_state(
+                        project_id,cursor_seq,publication_seq,last_extracted_epoch,
+                        last_status,last_error,updated_at
+                    ) VALUES (?,?,?,?,'idle',NULL,?)
+                    ON CONFLICT(project_id) DO UPDATE SET
+                        cursor_seq=MAX(axiom_memory_state.cursor_seq, excluded.cursor_seq),
+                        publication_seq=excluded.publication_seq,
+                        last_extracted_epoch=MAX(
+                            axiom_memory_state.last_extracted_epoch, excluded.last_extracted_epoch
+                        ),
+                        last_status='idle',
+                        last_error=NULL,
+                        updated_at=excluded.updated_at""",
+                    (batch.project_id, batch.to_seq, new_pub_seq, batch.history_epoch, stamp),
+                )
+                updated = await self._one(
+                    "SELECT * FROM axiom_memory_batches WHERE id=?", (batch.id,)
+                )
+                assert updated is not None
+                return self._memory_batch(updated), True
+        raise StaleHistoryError(stale_reason)
+
+    async def invalidate_memory_batch(self, batch_id: str, reason: str) -> None:
+        async with self._transaction():
+            await self._execute(
+                """UPDATE axiom_memory_batches
+                    SET status='invalidated',error=?,updated_at=?
+                    WHERE id=? AND status='prepared'""",
+                (reason, _now(), batch_id),
+            )
+
+    async def list_memory_index(
+        self, project_id: str, *, include_tombstones: bool = False
+    ) -> list[dict]:
+        async with self._lock:
+            self._check_open()
+            if await self._visible_project(project_id) is None:
+                return []
+            extra = "" if include_tombstones else " AND tombstone=0"
+            rows = await self._all(
+                f"""SELECT * FROM axiom_memory_index
+                    WHERE project_id=?{extra}
+                    ORDER BY publication_seq DESC, logical_id ASC""",
+                (project_id,),
+            )
+            return [
+                {
+                    "project_id": row["project_id"],
+                    "logical_id": row["logical_id"],
+                    "batch_id": row["batch_id"],
+                    "store_key": row["store_key"],
+                    "publication_seq": int(row["publication_seq"]),
+                    "tombstone": bool(row["tombstone"]),
+                    "source_refs": json.loads(row["source_refs_json"]),
+                }
+                for row in rows
+            ]

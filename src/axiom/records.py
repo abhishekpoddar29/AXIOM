@@ -118,3 +118,47 @@ class ReferenceBinding:
     identity: Any
     source_id: str
     workspace_revision: int
+
+
+@dataclass(frozen=True)
+class KnowledgeRecord:
+    id: str
+    project_id: str
+    batch_id: str
+    kind: str
+    content: str
+    status: str
+    source_ids: tuple[str, ...]
+    source_revisions: dict[str, int]
+    publication_seq: int
+    created_at: str
+    supersedes_id: str | None = None
+
+
+@dataclass(frozen=True)
+class MemoryState:
+    project_id: str
+    cursor_seq: int
+    publication_seq: int
+    last_extracted_epoch: int
+    last_status: str
+    last_error: str | None
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class MemoryBatch:
+    id: str
+    project_id: str
+    from_seq: int
+    to_seq: int
+    history_epoch: int
+    baseline_pub_seq: int
+    schema_version: str
+    model_selection: dict[str, Any]
+    candidates: tuple[dict[str, Any], ...]
+    status: str
+    publication_seq: int | None
+    error: str | None
+    created_at: str
+    updated_at: str

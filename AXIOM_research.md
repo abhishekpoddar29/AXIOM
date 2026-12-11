@@ -2,8 +2,18 @@
 
 **Research date:** 4 November 2026, Asia/Kolkata.  
 **Deployment amendment:** 6 November 2026 — user direction adds a maintained AXIOM application container and Docker Compose from Phase 0; the phase guide carries the implementation details.  
-**Status:** architecture research baseline, originally supported by source verification and dependency-only resolution. Phase 0 was implemented on 6 November 2026 and Phase 1 on 7 November. See [compatibility evidence](docs/compatibility.md) for passed local/live-provider/browser checks and their limits. Phases 2–7 remain proposals.  
+**Project status (6 December 2026):** Phases 0–4 are complete and have been tested, including Phase 4A MCP/browser, 4B Windows MCP, and 4C research and personal tools. Phase 5, source-backed derived memory, is next and has not started. Phases 6–7 remain planned. See [Phase 4 implementation and acceptance](docs/Phase-4_initial_discussion.md) and [compatibility evidence](docs/compatibility.md).
 **Purpose:** preserve AARHA's useful capabilities while replacing its competing execution paths with maintained components and a small amount of application code.
+
+### Current project position
+
+| State | Phases | Summary |
+|---|---|---|
+| Complete and tested | 0–4 | Runnable durable AXIOM core, scoped project files and approvals, exact project history, MCP foundation, browser automation, Windows desktop integration, and the selected research, weather, news, Gmail-read, and Calendar-read tools. |
+| Next | 5 | Add source-backed derived memory with LangMem candidates, validated publication, and restart-safe recovery. |
+| Planned | 6–7 | Candidate coding and verified application, followed by daily-use qualification and individually selected extensions. |
+
+This is the current delivery status. The historical research notes below describe what had or had not been verified when the research was first written; they do not override later implementation and acceptance evidence.
 
 ## 1. The decision
 
@@ -42,7 +52,7 @@ The application container and generated-code sandbox have different roles. Phase
 The intention is to preserve the product direction, not discard useful functionality just because its old implementation was large.
 
 | AARHA functionality | AXIOM placement |
-|---|---|
+|---|---|---|---|
 | Conversation, reasoning, clarification and project work | Main DeepAgents harness; ordinary clarification or an SDK interruption when continuation must pause |
 | Engineering and application creation | Coding skill, candidate workspace, Docker checks and browser acceptance |
 | Remember older discussions and build outcomes | Exact SQLite history plus source-backed project records |
@@ -649,16 +659,18 @@ Initially copy no live database, full memory manager, legacy graph, engineering 
 
 ## 19. Implementation order and exit gates
 
-| Step | Deliverable | Exit gate |
-|---|---|---|
-| 0. Project setup | Fresh package/lock, maintained image and Compose, selective AARHA adoption | Image builds/starts/health-checks; checkpoints survive recreation; Linux integration checks and host/container mappings are recorded |
-| 1. Runnable core | Fresh package, Gradio, selected provider, direct saver | Chat streams; restart restores thread; no AARHA runtime import |
-| 2. Model selection | Flash/Pro dropdown and immutable run selection | Same key; switch between completed turns; pending approval keeps original model; reasoning metadata survives |
-| 3. Useful tools and documents | Stable tools, selected project access, SDK review, file readback | Save discussed Markdown and retry normally; no Docker detour; actual pending cards reconcile after restart |
-| 4. Memory | Exact FTS history, project namespaces, LangMem/store and extraction cursor | 30-turn and cross-chat recall; accepted/corrected facts; extraction failure does not block reply; deletion works |
-| 5. Browser and desktop | Pinned sidecars, stateful MCP lifecycle | Consecutive calls preserve session; target observations and meaningful failures; selected vision capability respected |
-| 6. Coding | Candidate backend, Docker checks, apply/readback | Landing page uses actual assets; relevant checks and browser inspection pass; tested candidate matches applied files |
-| 7. Daily-use improvements | Needed voice/startup/background UI features | Add individually after core acceptance and resource measurements |
+The original coarse ordering has been aligned with the delivered phase plan. Phases 0–4 are complete; Phase 5 is the next implementation target.
+
+| Phase | Deliverable | Exit gate | Current status |
+|---|---|---|---|
+| 0 | Project setup and maintained application image/Compose. | Image starts and health-checks; checkpoints survive recreation; host/container mappings are recorded. | Complete and tested |
+| 1 | Durable project chat and captured model selection. | Chat streams, survives restart, and supports stop/reconnect and model switching. | Complete and tested |
+| 2 | Project files, ordinary saves, and approvals. | Saved content reads back correctly; pending actions reconcile after restart. | Complete and tested |
+| 3 | Exact project history and source lifecycle. | Search/read are project-scoped; corrections and deletion are respected. | Complete and tested |
+| 4 | MCP, browser, Windows desktop, and selected domain tools. | Connected tools return evidence; browser sessions and desktop ownership are managed; action outcomes are checked. | Complete and tested |
+| 5 | Source-backed derived memory. | Accepted/corrected knowledge has validated sources; extraction failure does not block chat; restart and deletion recovery pass. | Next; not started |
+| 6 | Candidate coding, Docker checks, and verified application. | Checks run against the candidate; applied files match the reviewed changes. | Planned |
+| 7 | Daily-use qualification and selected extensions. | Add individually after operational acceptance and resource measurement. | Planned |
 
 MCP lifecycle can develop alongside early file tools; this is an acceptance order, not a demand for serial waiting. Memory retrieval is usable before LangMem passes. Docker supports the default application runtime from Phase 0. Ordinary saves do not need the separate Phase 6 coding executor; its failure leaves the running application's chat/document features usable.
 
@@ -695,7 +707,7 @@ For memory, measure source-correct recall, false accepted decisions, retrieval l
 | Tested code versus host writes | Test a candidate and apply its identified changes after checking current bases. |
 | Simplicity versus restart consistency | Use upstream checkpoint/store implementations and a small durable source cursor, not multiple workflow engines. |
 
-### What this research verified
+### What the initial research verified (4 November 2026)
 
 The following records the original 4 November research revision. The 6 November Compose amendment updates deployment plans; it does not claim a container build, new runtime tests or a repeat of the original rendering checks.
 
@@ -707,11 +719,11 @@ The following records the original 4 November research revision. The 6 November 
 - SQLite FTS5 was available in a temporary in-memory check in the existing Python environment; a fresh AXIOM installation remains untested.
 - All 445 application/configuration/test files in the research fingerprint remained unchanged. Only this document and supporting research artifacts were created.
 
-### What is not yet verified
+### What the initial research did not verify at that time
 
-No AXIOM package was installed or run. No paid model call, live AARHA database read, Windows/browser action, Docker execution, MCP handshake or new memory benchmark was performed for this research. Dependency resolution is not runtime acceptance. Library issue reports identify tests to perform; they do not prove every current release fails.
+No AXIOM package was installed or run for the original research exercise. No paid model call, live AARHA database read, Windows/browser action, Docker execution, MCP handshake or new memory benchmark was performed for that research. Dependency resolution was not runtime acceptance. These statements describe the 4 November research work only; Phases 0–4 were implemented and tested afterward, as recorded in the current status above and the linked implementation evidence.
 
-The critical remaining gates are DeepSeek reasoning/tool replay, model switching through checkpoints, SQLite store cancellation/deletion, LangMem extraction quality with the selected provider, stateful mixed MCP sessions, Gradio approval/cancellation and exact candidate application. A failed gate should lead to the smallest focused integration change, not another general orchestration layer.
+Phase 5 still needs its planned LangMem extraction, source validation, durable publication/recovery, and measured quality gates. Phases 6–7 remain future work. A failed gate should lead to the smallest focused integration change, not another general orchestration layer.
 
 ## 21. Source and license register
 

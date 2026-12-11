@@ -71,6 +71,17 @@ def build_report(settings: Settings) -> dict:
     except OSError as exc:
         checks["data_directory"] = {"status": "failed", "error": type(exc).__name__}
     healthy = all(row["status"] == "passed" for row in [*packages.values(), *checks.values()])
+    try:
+        importlib.import_module("langmem")
+        langmem_available = True
+    except Exception:
+        langmem_available = False
+    if not langmem_available:
+        derived_memory_status = "extra_not_installed"
+    elif settings.memory.enabled:
+        derived_memory_status = "enabled"
+    else:
+        derived_memory_status = "available_disabled"
     return {
         "application": settings.name,
         "version": __version__,
@@ -103,9 +114,9 @@ def build_report(settings: Settings) -> dict:
             "chat": "available_with_provider_key",
             "project_editing": "available_with_configured_mount_and_access",
             "project_review": "native_sdk_interrupts",
-            "history": "phase_3",
-            "connected_tools": "phase_4",
-            "derived_memory": "phase_5",
+            "history": "available",
+            "connected_tools": "available_when_configured",
+            "derived_memory": derived_memory_status,
             "generated_code_execution": "phase_6",
         },
     }

@@ -41,7 +41,7 @@ COPY config.toml ./config.toml
 # The test image has its own dependency environment and contains only repository tests.
 FROM base AS test
 RUN --mount=type=cache,target=/root/.cache/uv \
-    UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --group dev --no-editable
+    UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --group dev --extra memory --no-editable
 COPY tests ./tests
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q", "-o", "cache_dir=/tmp/pytest-cache"]
@@ -49,7 +49,7 @@ CMD ["python", "-m", "pytest", "-q", "-o", "cache_dir=/tmp/pytest-cache"]
 # The final/default target contains production dependencies only.
 FROM base AS runtime
 RUN --mount=type=cache,target=/root/.cache/uv \
-    UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --no-dev --no-editable
+    UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --no-dev --extra memory --no-editable
 COPY --from=frontend /frontend/dist /app/ui/dist
 USER 10001:10001
 EXPOSE 7860

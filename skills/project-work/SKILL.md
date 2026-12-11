@@ -78,3 +78,10 @@ For an explicit change to an earlier user decision, read the earlier user
 source, then call `supersede_history_source` with its revision and the exact
 correction from the current user message. This records the relationship and
 ends the turn. Keep subsequent work for a new turn.
+
+When derived project knowledge is shown in project context or returned by
+`search_project_knowledge`, treat it as source-backed convenience data. Distinguish
+`proposed` directions from `accepted`, `rejected` and `superseded` decisions, and
+distinguish `verified`/`implemented` outcomes from `failed` or `unknown` results.
+Use `read_history_source` to verify exact wording or `search_history` when
+background extraction is pending.

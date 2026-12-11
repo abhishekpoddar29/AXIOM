@@ -11,6 +11,14 @@ enabled = true
 adaptive = true
 address_name = "Abhi"
 
+# Derived project memory (Phase 5). Set AXIOM_MEMORY_ENABLED=true or enabled = true
+# to run asynchronous LangMem extraction into AsyncSqliteStore.
+[memory]
+enabled = false
+extraction_model = "run_default"
+semantic_index = false
+briefing_limit = 8
+
 [provider]
 api_base = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"

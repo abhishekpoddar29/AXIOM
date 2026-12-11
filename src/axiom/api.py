@@ -253,6 +253,7 @@ async def _snapshot(runtime: Runtime, chat_id: str) -> dict:
         "project_binding": _binding_view(view.get("project_binding")),
         "pending_review": _review_view(view.get("pending_review")),
         "usage": _usage_view(view.get("usage", {})),
+        "memory_status": view.get("memory_status"),
     }
 
 
@@ -325,6 +326,7 @@ def register_api(app: FastAPI, settings: Settings) -> None:
             "windows_tasks": any(
                 server.key == "windows" and server.enabled for server in settings.mcp_servers
             ),
+            "memory_enabled": settings.memory.enabled,
         }
 
     @router.post("/windows/folder-picker", dependencies=json_body)
@@ -352,6 +354,32 @@ def register_api(app: FastAPI, settings: Settings) -> None:
     @router.get("/projects/{project_id}/workspace")
     async def read_binding(request: Request, project_id: str) -> dict | None:
         return _binding_view(await _command(_runtime(request).workspace_binding(project_id)))
+
+    @router.get("/projects/{project_id}/memory")
+    async def read_project_memory(
+        request: Request,
+        project_id: str,
+        query: str | None = None,
+        kind: str | None = None,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> dict:
+        runtime = _runtime(request)
+        if await runtime.store.get_project(project_id) is None:
+            raise HTTPException(404, "Project not found.")
+        state = await _command(runtime.memory_status(project_id))
+        if runtime.knowledge is None:
+            return {"status": state, "items": []}
+        chats = await runtime.store.list_chats(project_id)
+        if not chats:
+            return {"status": state, "items": []}
+        scope = await _command(runtime.store.history_scope(chats[0].id))
+        page = await _command(
+            runtime.knowledge.search(
+                scope, query=query, kind=kind, status=status, limit=min(max(limit, 1), 20)
+            )
+        )
+        return {"status": state, "items": page["items"], "next_cursor": page["next_cursor"]}
 
     @router.patch("/projects/{project_id}/workspace", dependencies=json_body)
     async def configure_binding(
