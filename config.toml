@@ -108,5 +108,13 @@ connect_timeout_seconds = 12
 [windows_connector]
 url = "http://127.0.0.1:8788"
 
+# Phase 6 host sandbox runner for isolated Docker code and on-demand GUI checks.
+# Runs on host loopback; set AXIOM_SANDBOX_TOKEN to enable. Zero Docker socket in AXIOM.
+[sandbox]
+url = "http://127.0.0.1:8789"
+python_image = "axiom-check-python"
+web_image = "axiom-check-web"
+timeout_seconds = 120
+
 # Add host-specific project mappings here and matching bind mounts to a local
 # Compose override. Keep personal paths out of the public repository.

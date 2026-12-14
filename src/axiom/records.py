@@ -162,3 +162,40 @@ class MemoryBatch:
     error: str | None
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class CandidateWorkspace:
+    id: str
+    project_id: str
+    chat_id: str
+    thread_id: str
+    workspace_revision: int
+    root_identity: Any
+    base_manifest: dict[str, Any]
+    candidate_digest: str
+    container_id: str | None
+    status: str
+    apply_progress: dict[str, Any]
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class CandidateCheck:
+    id: str
+    candidate_id: str
+    run_id: str
+    candidate_digest: str
+    settled_digest: str
+    layer: str
+    command: str
+    network_mode: str
+    image: str
+    exit_code: int | None
+    passed: bool
+    output_excerpt: str
+    mutated_files: dict[str, list[str]]
+    keyframes: tuple[dict[str, Any], ...]
+    duration_ms: int
+    created_at: str

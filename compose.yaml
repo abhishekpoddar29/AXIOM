@@ -25,6 +25,8 @@ services:
       AXIOM_USE_GRADIO: "${AXIOM_USE_GRADIO:-0}"
       AXIOM_WINDOWS_URL: "${AXIOM_WINDOWS_URL:-http://host.docker.internal:8788}"
       AXIOM_WINDOWS_TOKEN: "${AXIOM_WINDOWS_TOKEN:-}"
+      AXIOM_SANDBOX_URL: "${AXIOM_SANDBOX_URL:-http://host.docker.internal:8789}"
+      AXIOM_SANDBOX_TOKEN: "${AXIOM_SANDBOX_TOKEN:-}"
       GRADIO_ANALYTICS_ENABLED: "False"
       LANGSMITH_TRACING: "false"
       ANONYMIZED_TELEMETRY: "false"

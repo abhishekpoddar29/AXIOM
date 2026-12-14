@@ -18,6 +18,8 @@ from uuid import uuid4
 import aiosqlite
 
 from axiom.records import (
+    CandidateCheck,
+    CandidateWorkspace,
     Chat,
     ChatDeletion,
     HistoryScope,
@@ -33,7 +35,7 @@ from axiom.records import (
     readable_text,
 )
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 ACTIVE_STATUSES = frozenset({"queued", "running", "interrupted", "paused"})
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 WORKSPACE_MODES = frozenset({"discussion", "readonly", "review", "edit"})
@@ -291,6 +293,44 @@ _MEMORY_DDL = (
         ON axiom_memory_index(project_id,publication_seq DESC)""",
 )
 
+_CANDIDATES_DDL = (
+    """CREATE TABLE IF NOT EXISTS axiom_candidates (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES axiom_projects(id) ON DELETE CASCADE,
+        chat_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        workspace_revision INTEGER NOT NULL,
+        root_identity_json TEXT NOT NULL,
+        base_manifest_json TEXT NOT NULL,
+        candidate_digest TEXT NOT NULL,
+        container_id TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        apply_progress_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL)""",
+    """CREATE INDEX IF NOT EXISTS axiom_candidates_project_thread
+        ON axiom_candidates(project_id,thread_id,status,created_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS axiom_candidate_checks (
+        id TEXT PRIMARY KEY,
+        candidate_id TEXT NOT NULL REFERENCES axiom_candidates(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL,
+        candidate_digest TEXT NOT NULL,
+        settled_digest TEXT NOT NULL,
+        layer TEXT NOT NULL,
+        command TEXT NOT NULL,
+        network_mode TEXT NOT NULL,
+        image TEXT NOT NULL,
+        exit_code INTEGER,
+        passed INTEGER NOT NULL,
+        output_excerpt TEXT NOT NULL DEFAULT '',
+        mutated_files_json TEXT NOT NULL DEFAULT '{}',
+        keyframes_json TEXT NOT NULL DEFAULT '[]',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL)""",
+    """CREATE INDEX IF NOT EXISTS axiom_candidate_checks_lookup
+        ON axiom_candidate_checks(candidate_id,settled_digest,created_at DESC)""",
+)
+
 
 class Store:
     """Serialize short application transactions on one connection; never invoke a graph here."""
@@ -315,7 +355,7 @@ class Store:
             async with store._transaction():
                 await store._execute(_DDL[0])
                 row = await store._one("SELECT version FROM axiom_schema_version WHERE singleton=1")
-                if row is not None and row["version"] not in {1, 2, 3, 4, 5, 6, 7, SCHEMA_VERSION}:
+                if row is not None and row["version"] not in {1, 2, 3, 4, 5, 6, 7, 8, SCHEMA_VERSION}:
                     raise SchemaVersionError(
                         f"Unsupported AXIOM schema {row['version']}; this build supports {SCHEMA_VERSION}."
                     )
@@ -334,6 +374,8 @@ class Store:
                 for statement in _HISTORY_DDL:
                     await store._execute(statement)
                 for statement in _MEMORY_DDL:
+                    await store._execute(statement)
+                for statement in _CANDIDATES_DDL:
                     await store._execute(statement)
                 if row is None:
                     await store._execute(
@@ -2202,3 +2244,224 @@ class Store:
                 }
                 for row in rows
             ]
+
+    @staticmethod
+    def _candidate(row: aiosqlite.Row) -> CandidateWorkspace:
+        return CandidateWorkspace(
+            id=row["id"],
+            project_id=row["project_id"],
+            chat_id=row["chat_id"],
+            thread_id=row["thread_id"],
+            workspace_revision=int(row["workspace_revision"]),
+            root_identity=json.loads(row["root_identity_json"]),
+            base_manifest=json.loads(row["base_manifest_json"]),
+            candidate_digest=row["candidate_digest"],
+            container_id=row["container_id"],
+            status=row["status"],
+            apply_progress=json.loads(row["apply_progress_json"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _candidate_check(row: aiosqlite.Row) -> CandidateCheck:
+        return CandidateCheck(
+            id=row["id"],
+            candidate_id=row["candidate_id"],
+            run_id=row["run_id"],
+            candidate_digest=row["candidate_digest"],
+            settled_digest=row["settled_digest"],
+            layer=row["layer"],
+            command=row["command"],
+            network_mode=row["network_mode"],
+            image=row["image"],
+            exit_code=row["exit_code"],
+            passed=bool(row["passed"]),
+            output_excerpt=row["output_excerpt"],
+            mutated_files=json.loads(row["mutated_files_json"]),
+            keyframes=tuple(json.loads(row["keyframes_json"])),
+            duration_ms=int(row["duration_ms"]),
+            created_at=row["created_at"],
+        )
+
+    async def create_candidate(
+        self,
+        *,
+        candidate_id: str,
+        project_id: str,
+        chat_id: str,
+        thread_id: str,
+        workspace_revision: int,
+        root_identity: Any,
+        base_manifest: dict[str, Any],
+        candidate_digest: str,
+    ) -> CandidateWorkspace:
+        stamp = _now()
+        async with self._transaction():
+            await self._execute(
+                """INSERT INTO axiom_candidates(
+                    id,project_id,chat_id,thread_id,workspace_revision,
+                    root_identity_json,base_manifest_json,candidate_digest,
+                    container_id,status,apply_progress_json,created_at,updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,NULL,'open','{}',?,?)""",
+                (
+                    candidate_id,
+                    project_id,
+                    chat_id,
+                    thread_id,
+                    workspace_revision,
+                    _json(root_identity),
+                    _json(base_manifest),
+                    candidate_digest,
+                    stamp,
+                    stamp,
+                ),
+            )
+            row = await self._one("SELECT * FROM axiom_candidates WHERE id=?", (candidate_id,))
+            assert row is not None
+            return self._candidate(row)
+
+    async def get_candidate(self, candidate_id: str) -> CandidateWorkspace | None:
+        async with self._lock:
+            self._check_open()
+            row = await self._one("SELECT * FROM axiom_candidates WHERE id=?", (candidate_id,))
+            return self._candidate(row) if row is not None else None
+
+    async def active_candidate(
+        self, project_id: str, thread_id: str | None = None
+    ) -> CandidateWorkspace | None:
+        async with self._lock:
+            self._check_open()
+            if thread_id is not None:
+                row = await self._one(
+                    """SELECT * FROM axiom_candidates
+                        WHERE project_id=? AND thread_id=? AND status IN ('open','applying')
+                        ORDER BY created_at DESC LIMIT 1""",
+                    (project_id, thread_id),
+                )
+            else:
+                row = await self._one(
+                    """SELECT * FROM axiom_candidates
+                        WHERE project_id=? AND status IN ('open','applying')
+                        ORDER BY created_at DESC LIMIT 1""",
+                    (project_id,),
+                )
+            return self._candidate(row) if row is not None else None
+
+    async def list_candidates(
+        self, project_id: str, *, status: str | None = None
+    ) -> list[CandidateWorkspace]:
+        async with self._lock:
+            self._check_open()
+            if status is not None:
+                rows = await self._all(
+                    "SELECT * FROM axiom_candidates WHERE project_id=? AND status=? ORDER BY created_at DESC",
+                    (project_id, status),
+                )
+            else:
+                rows = await self._all(
+                    "SELECT * FROM axiom_candidates WHERE project_id=? ORDER BY created_at DESC",
+                    (project_id,),
+                )
+            return [self._candidate(row) for row in rows]
+
+    async def update_candidate(
+        self,
+        candidate_id: str,
+        *,
+        candidate_digest: str | None = None,
+        container_id: str | None | object = ...,
+        status: str | None = None,
+        apply_progress: dict[str, Any] | None = None,
+    ) -> CandidateWorkspace:
+        async with self._transaction():
+            row = await self._one("SELECT * FROM axiom_candidates WHERE id=?", (candidate_id,))
+            if row is None:
+                raise StorageError(f"Candidate {candidate_id} not found.")
+            new_digest = candidate_digest if candidate_digest is not None else row["candidate_digest"]
+            new_cid = row["container_id"] if container_id is ... else container_id
+            new_status = status if status is not None else row["status"]
+            new_progress = (
+                _json(apply_progress)
+                if apply_progress is not None
+                else row["apply_progress_json"]
+            )
+            await self._execute(
+                """UPDATE axiom_candidates
+                    SET candidate_digest=?,container_id=?,status=?,apply_progress_json=?,updated_at=?
+                    WHERE id=?""",
+                (new_digest, new_cid, new_status, new_progress, _now(), candidate_id),
+            )
+            updated = await self._one("SELECT * FROM axiom_candidates WHERE id=?", (candidate_id,))
+            assert updated is not None
+            return self._candidate(updated)
+
+    async def record_candidate_check(
+        self,
+        *,
+        candidate_id: str,
+        run_id: str,
+        candidate_digest: str,
+        settled_digest: str,
+        layer: str,
+        command: str,
+        network_mode: str,
+        image: str,
+        exit_code: int | None,
+        passed: bool,
+        output_excerpt: str,
+        mutated_files: dict[str, list[str]],
+        keyframes: list[dict[str, Any]],
+        duration_ms: int,
+    ) -> CandidateCheck:
+        check_id = str(uuid4())
+        stamp = _now()
+        async with self._transaction():
+            await self._execute(
+                """INSERT INTO axiom_candidate_checks(
+                    id,candidate_id,run_id,candidate_digest,settled_digest,
+                    layer,command,network_mode,image,exit_code,passed,
+                    output_excerpt,mutated_files_json,keyframes_json,duration_ms,created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    check_id,
+                    candidate_id,
+                    run_id,
+                    candidate_digest,
+                    settled_digest,
+                    layer,
+                    command,
+                    network_mode,
+                    image,
+                    exit_code,
+                    1 if passed else 0,
+                    output_excerpt[:16_000],
+                    _json(mutated_files),
+                    _json(keyframes),
+                    duration_ms,
+                    stamp,
+                ),
+            )
+            row = await self._one("SELECT * FROM axiom_candidate_checks WHERE id=?", (check_id,))
+            assert row is not None
+            return self._candidate_check(row)
+
+    async def list_candidate_checks(
+        self, candidate_id: str, *, settled_digest: str | None = None
+    ) -> list[CandidateCheck]:
+        async with self._lock:
+            self._check_open()
+            if settled_digest is not None:
+                rows = await self._all(
+                    """SELECT * FROM axiom_candidate_checks
+                        WHERE candidate_id=? AND settled_digest=?
+                        ORDER BY created_at DESC""",
+                    (candidate_id, settled_digest),
+                )
+            else:
+                rows = await self._all(
+                    """SELECT * FROM axiom_candidate_checks
+                        WHERE candidate_id=? ORDER BY created_at DESC""",
+                    (candidate_id,),
+                )
+            return [self._candidate_check(row) for row in rows]

@@ -85,3 +85,34 @@ When derived project knowledge is shown in project context or returned by
 distinguish `verified`/`implemented` outcomes from `failed` or `unknown` results.
 Use `read_history_source` to verify exact wording or `search_history` when
 background extraction is pending.
+
+## Candidate coding and 3-layer verification
+
+Use the private candidate workbench (`/workspace/`) for application builds, refactors
+and multi-file code changes. Ordinary Markdown/spec document saves continue to use
+`save_document` directly on `/project/...` without opening a candidate.
+
+- Call `open_candidate` to snapshot `/project/` into `/workspace/`. While a candidate
+  is active, read `/project/` only for comparison and perform all code edits under
+  `/workspace/`.
+- Run **Layer 1** build/type/unit checks (`run_candidate_check` with `layer="logic"`,
+  `network_mode="offline"` by default; use `network_mode="deps"` only when installing
+  packages). Use `image="python"` for Python projects and `image="web"` for Node/TS/web.
+- If a check command mutates tracked source files (e.g. a formatter or generator),
+  `run_candidate_check` reconciles those edits back into `/workspace/` and reports
+  `source_mutated=true`. Always re-run checks on the settled digest before applying.
+- Run **Layer 2** programmatic Playwright GUI checks (`run_candidate_check` with
+  `layer="gui"`, `image="web"`, `collect_keyframes=true`) **only when the project has
+  GUI/web/interactive features to test** (e.g. DOM/HUD, `<canvas>`, keyboard/mouse/blur
+  interactions). Use `page.clock.install()` and prefer `page.clock.runFor(ms)` over
+  `fastForward(ms)` for `requestAnimationFrame` loops so frames step deterministically.
+  Save up to 12 PNG keyframes into `process.env.AXIOM_KEYFRAMES_DIR`; for vision-capable
+  models they are attached inline automatically (do not copy PNGs into `/workspace/`).
+  CLI/backend/library projects stop at Layer 1.
+- Never use Windows-MCP for automated web or game GUI testing. Use `preview_candidate`
+  plus Playwright MCP (Layer 3) or inspect Layer 2 keyframe screenshots when visual
+  layout verification is needed.
+- Call `apply_candidate` only after the current `candidate_digest` has a passing check
+  receipt. Report exact applied/deleted paths and digests from receipts, or report
+  freshness conflicts / partial-apply states honestly. Call `discard_candidate` if
+  abandoning a candidate.

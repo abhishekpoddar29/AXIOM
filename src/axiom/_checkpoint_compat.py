@@ -75,3 +75,6 @@ user-accepted decisions, rejected options, superseded choices and observed outco
 When exact wording is required or derived extraction is still pending, verify with
 search_history and read_history_source.
 """
+PHASE5_V2_RUNTIME_SHA256 = "743b2735ddad4e0ca1104ebf4bbcabb981919f4ebb08fc2fc11f099ebae9da38"
+PHASE5_WORKSPACE_SHA256 = "75e3450cf95885dbf23e8e32f0f5aa34d504a75918e3809b1e58da0244750d4e"
+PHASE5_MEMORY_SHA256 = "8ab0799ed4b7502509651083f70576a8ed4b3499026f3cb77781477517e29d9c"

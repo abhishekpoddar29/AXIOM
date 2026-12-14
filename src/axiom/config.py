@@ -67,6 +67,15 @@ class WindowsConnectorConfig:
 
 
 @dataclass(frozen=True)
+class SandboxConfig:
+    url: str
+    token: str = field(repr=False)
+    python_image: str = "axiom-check-python"
+    web_image: str = "axiom-check-web"
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
 class MemoryConfig:
     enabled: bool = False
     extraction_model: str = "run_default"
@@ -90,6 +99,7 @@ class Settings:
     personality: PersonalityProfile = PersonalityProfile()
     windows_connector: WindowsConnectorConfig | None = None
     memory: MemoryConfig = MemoryConfig()
+    sandbox: SandboxConfig | None = None
 
 
 def _table(value: object, name: str) -> dict:
@@ -247,6 +257,7 @@ def load_settings(
         "personality",
         "windows_connector",
         "memory",
+        "sandbox",
     }
     if unknown:
         raise ConfigError(f"Unknown configuration sections: {', '.join(sorted(unknown))}.")
@@ -413,6 +424,68 @@ def load_settings(
         semantic_index=semantic_index,
         briefing_limit=briefing_limit,
     )
+    sandbox_table = _table(raw.get("sandbox", {}), "sandbox")
+    unknown_sandbox = set(sandbox_table) - {
+        "url",
+        "python_image",
+        "web_image",
+        "timeout_seconds",
+    }
+    if unknown_sandbox:
+        raise ConfigError(f"Unknown sandbox settings: {', '.join(sorted(unknown_sandbox))}.")
+    sandbox_url = _string(
+        env.get("AXIOM_SANDBOX_URL") or sandbox_table.get("url", "http://127.0.0.1:8789"),
+        "sandbox.url",
+    )
+    try:
+        sb_endpoint = urlparse(sandbox_url)
+        sb_port = sb_endpoint.port
+    except ValueError as exc:
+        raise ConfigError("The sandbox runner URL is invalid.") from exc
+    if (
+        sb_endpoint.scheme != "http"
+        or sb_endpoint.hostname not in {"127.0.0.1", "::1", "localhost", "host.docker.internal"}
+        or not sb_port
+        or sb_endpoint.username is not None
+        or sb_endpoint.path not in {"", "/"}
+        or sb_endpoint.params
+        or sb_endpoint.query
+        or sb_endpoint.fragment
+    ):
+        raise ConfigError("Use a local sandbox runner HTTP address with an explicit port.")
+    sandbox_token = env.get("AXIOM_SANDBOX_TOKEN", "")
+    if sandbox_token and (
+        not 32 <= len(sandbox_token) <= 256
+        or not sandbox_token.isascii()
+        or not sandbox_token.isprintable()
+        or " " in sandbox_token
+    ):
+        raise ConfigError(
+            "AXIOM_SANDBOX_TOKEN must be 32–256 printable ASCII characters without spaces."
+        )
+    python_image = _string(
+        env.get("AXIOM_SANDBOX_PYTHON_IMAGE")
+        or sandbox_table.get("python_image", "axiom-check-python"),
+        "sandbox.python_image",
+    )
+    web_image = _string(
+        env.get("AXIOM_SANDBOX_WEB_IMAGE") or sandbox_table.get("web_image", "axiom-check-web"),
+        "sandbox.web_image",
+    )
+    sb_timeout = sandbox_table.get("timeout_seconds", 120.0)
+    if type(sb_timeout) not in {int, float} or not 1 <= sb_timeout <= 600:
+        raise ConfigError("sandbox.timeout_seconds must be between 1 and 600 seconds.")
+    sandbox = (
+        SandboxConfig(
+            url=sandbox_url,
+            token=sandbox_token,
+            python_image=python_image,
+            web_image=web_image,
+            timeout_seconds=float(sb_timeout),
+        )
+        if sandbox_token
+        else None
+    )
     raw_data_dir = env.get("AXIOM_DATA_DIR")
     data_dir = Path(raw_data_dir).expanduser().resolve() if raw_data_dir else _default_data_dir(env)
     mcp_servers = tuple(_local_mcp_settings(server, data_dir, env) for server in mcp_servers)
@@ -431,6 +504,7 @@ def load_settings(
         personality=personality,
         windows_connector=WindowsConnectorConfig(windows_url, token) if token else None,
         memory=memory,
+        sandbox=sandbox,
     )
 
 

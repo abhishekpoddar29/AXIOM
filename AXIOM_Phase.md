@@ -2,7 +2,7 @@
 
 **Draft date:** 5 November 2026, Asia/Kolkata.  
 **Deployment amendment:** 6 November 2026 — maintain the AXIOM application image and Docker Compose setup from Phase 0.  
-**Status (6 December 2026):** Phases 0–4 are complete and tested. Phase 4 includes the MCP foundation and Playwright browser lane (4A), Windows MCP connection, desktop actions and ownership/recovery (4B), and the selected research, weather, news, read-only Google, and research-skill integrations (4C). Phase 5, source-backed derived memory, is next and has not started; Phases 6–7 remain planned. See [Phase 4 implementation and acceptance](docs/Phase-4_initial_discussion.md) and [compatibility evidence](docs/compatibility.md).
+**Status (14 December 2026):** Phases 0–5 are complete and tested. Phase 4 covers MCP/browser (4A), Windows MCP (4B), and research/weather/read-only Google tools (4C). Phase 5 delivers source-backed derived project memory (`LangMem` + `AsyncSqliteStore` + coalescing worker + live hardening). Phase 6 (candidate coding, trusted Docker check runner, 3-layer logic + programmatic Playwright GUI + visual verification, and freshness-checked apply) is locked and next; Phase 7 remains planned. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), and [compatibility evidence](docs/compatibility.md).
 **Architecture baseline:** [AXIOM_research.md](AXIOM_research.md).  
 **Reference codebase:** [AARHA](../aarha_local/), retained intact.
 
@@ -710,27 +710,41 @@ This phase adds coding through the existing main harness. It does not add archit
 
 ### Changes, functionality and improvement
 
-Add a real application-managed durable candidate, a narrow Docker check operation through an explicitly configured trusted executor, a browser preview route and freshness-checked application/readback.
+Add a real application-managed durable candidate (`/data/candidates/<candidate_id>/`), a narrow host-side Docker check runner (`axiom.sandbox_runner`, loopback + bearer token, zero Docker socket in `axiom`), a **3-layer verification pipeline** (core build/unit checks, programmatic Playwright GUI/input test harness with virtual-clock precision, and deliberate visual/preview inspection), and freshness-checked application/readback.
 
-The user can build or modify a project, inspect its candidate, see meaningful check results and receive the actual applied result. An unavailable coding executor leaves chat and ordinary saves usable while the AXIOM application container remains running.
+The user can build or modify a project (including interactive web apps and real-time `<canvas>` games), run real compilers/tests and deterministic GUI harnesses inside isolated containers without touching the host desktop, inspect keyframe screenshots and check receipts bound to the exact candidate digest, and apply verified changes safely. An unavailable coding executor leaves chat, history, derived memory, MCP, and ordinary saves usable while the AXIOM application container remains running.
+
+### Locked 3-layer verification and GUI automation boundaries (14 December 2026)
+
+AXIOM separates the **LLM brain** (planning, writing code/tests, diagnosing failures, inspecting keyframe screenshots) from **fast programmatic execution hands** (inside isolated Docker containers):
+
+| Layer | What runs | Precision & location | Key boundary |
+|---|---|---|---|
+| **Layer 1 · Logic & Build** | `tsc --noEmit`, `npm run build`, `vitest`, `pytest`, `ruff`, etc. | `<1 ms` / tick inside isolated check container | Runs against the verified tar-streamed `candidate_digest`; offline (`--network none`) by default unless explicit `deps` mode is selected. |
+| **Layer 2 · Automated GUI & Input Harness (on-demand)** | Programmatic headless Playwright script written/run by AXIOM against the candidate build (`page.clock.install()` + `fastForward(ms)`, real keyboard/mouse/blur/viewport input, DOM/HUD/`localStorage` assertions, zero-console-error checks, `<canvas>` pixel diffs) | `1–16 ms` deterministic virtual-clock precision inside check container | **Invoked only when the project has GUI/web/interactive features to test** (CLI/backend/library projects stop at Layer 1). Produces pass/fail receipts and bounded keyframe PNG artifacts tied to `candidate_digest`. For native Python/SDL GUI apps (`pygame`), uses headless `SDL_VIDEODRIVER=dummy` + scripted events + PNG frames. |
+| **Layer 3 · Visual & Exploratory Review** | Existing Playwright MCP (Phase 4A) hitting an isolated preview endpoint and/or Flash vision reviewing Layer 2 keyframe PNGs | Seconds (deliberate, human-reviewable) | Catches layout clipping, overlap, contrast, and broken assets that code assertions miss; screenshots attach to the owning chat turn with SHA-256 digests. |
+
+**Explicitly excluded boundary — Windows-MCP & 50 ms vision loops:**
+- **Do not use Windows-MCP** to drive web/game GUI tests. LLM vision-action round trips take ~1.5–5 seconds per step (incompatible with 50 ms real-time input loops), Windows UI Automation is blind to `<canvas>` internals, and physical desktop takeover blocks the user's PC and flakes on OS focus changes. Windows-MCP remains strictly for human-speed desktop workflows.
+- **No raw Docker socket in `axiom`:** The host runner (`127.0.0.1:8789`, `AXIOM_SANDBOX_TOKEN`) accepts only narrow lifecycle/check operations on AXIOM-labeled containers (`io.axiom.managed=true`, `io.axiom.candidate=<id>`), enforcing `--pull never`, `--cap-drop ALL`, `--security-opt no-new-privileges=true`, `--read-only`, CPU/memory/PID caps, non-root execution, zero host mounts, and zero secret inheritance (`DEEPSEEK_API_KEY`, OAuth grants, connector tokens).
 
 ### Small implementation steps
 
 | Step | Work and way to achieve it | Observable result |
 |---|---|---|
-| 6.0 | Configure and verify the trusted Docker-control connector, preferably a narrow host/sidecar runner exposing owned check operations. Keep raw daemon access out of the default app/model tool surface; document actual privileges. | The core can request checks without assuming that installing Docker CLI grants sibling-container access. |
-| 6.1 | Create/open a real private candidate from the selected project scope. Persist original root/identity, candidate location, base input manifest, candidate ID/revision and work mode. | Restart reconstructs the same original/candidate mapping. |
-| 6.2 | Keep `/project/` mapped to original files for read-only comparison and `/workspace/` to candidate editing. Restore mappings before resumed tools execute. | A path already in checkpoint history never silently changes its meaning. |
-| 6.3 | Define a byte-based change manifest: create, update and delete; include binary assets and expected absence for new paths. Define transfer/exclusion rules for dependencies, secrets and build outputs. | New files, edits, deletions and preserved image bytes are represented explicitly. |
-| 6.4 | Let SDK file tools edit the candidate. Invalidate affected check evidence whenever candidate inputs change. Add binary-producing operations only for actual required asset workflows. | The candidate directory is the single writable source during coding. |
-| 6.5 | Synchronize an identified candidate revision into an owned Docker container. Verify the transferred input manifest/digest before commands run. | The container actually contains the revision named in check evidence. |
-| 6.6 | Execute relevant project commands; capture exit status, output, durations and environment identity. Make dependency/network access an explicit execution setting. | Checks use the real project's tools instead of a small language recipe whitelist. |
-| 6.7 | Inspect source changes caused by commands. Export/reconcile them into the application-managed candidate, establish the resulting revision, and run affected checks against that settled revision. | A result for older bytes is not stamped onto modified source. |
-| 6.8 | For web work, run the preview server inside the owned container and expose only its intended local preview endpoint. Use Playwright interactions/screenshots and actual assets; tie observations to the candidate revision. | Browser acceptance checks the actual application, not only its returned HTML or a snapshot. |
-| 6.9 | Freeze the complete checked candidate/change set for application. If selecting only a subset, construct the resulting candidate and recheck it first. Preflight original root/identity, relevant baseline inputs, target preconditions and expected absence of new paths. | External edits, deletions, new-file collisions and changed application scope require reconciliation/rechecks. |
-| 6.10 | Apply identified creates/updates/deletes through the narrow workspace operation. Recheck preconditions at each effect, record per-path progress and read back bytes/absence. Compare the resulting relevant manifest with the checked candidate revision. | Applied results match the checked resulting project; partial effects remain visible. |
-| 6.11 | Recover after failures between application and recording/readback. Inspect each uncertain target before continuation. Clean up only containers/candidates owned by the recorded work under the chosen retention policy. | Restart never blindly reapplies an unknown write or deletes unrelated resources. |
-| 6.12 | Run real small-project acceptance, including a landing page with actual images, a source-changing command, an external host edit and interruption during multi-file apply. | The whole coding path is proven with real Docker/browser behaviour. |
+| 6.0 | Add the narrow host-side trusted Docker runner (`axiom.sandbox_runner` on `127.0.0.1:8789`, bearer auth `AXIOM_SANDBOX_TOKEN`, reached from Compose via `host.docker.internal:8789`) exposing only preflight, create, tar-sync/exec, preview-start/stop, and owned cleanup. Keep raw daemon access out of `axiom`. | Core requests isolated checks without a Docker socket in `axiom` or fragile host bind mounts. |
+| 6.1 | Create/open a real private candidate under `/data/candidates/<candidate_id>/` from the selected project scope (mount or `windows_connector`). Persist original root/identity, candidate location, base input manifest, candidate ID/revision and work mode. | Restart reconstructs the same original/candidate mapping. |
+| 6.2 | Keep `/project/` mapped to original files (read-only during active candidate coding) and `/workspace/` to candidate editing via `CompositeBackend`. Restore mappings before resumed tools execute. | A path already in checkpoint history never silently changes its meaning. |
+| 6.3 | Define a byte-based change manifest (`src/axiom/snapshot.py`): create, update and explicit delete; include binary assets and expected absence for new paths; exclude `.git`, `node_modules`, `.venv`, `dist`, and secret files (`.env*`, `*.key`, `*.pem`). | New files, edits, deletions and preserved image bytes are represented deterministically by SHA-256. |
+| 6.4 | Let native SDK file tools edit `/workspace/`. Recompute `candidate_digest` and invalidate stale check evidence whenever candidate inputs change. | The candidate directory is the single writable source during coding. |
+| 6.5 | Stream the candidate tar archive into an owned hardened Docker container and verify the transferred input manifest/digest before commands run. | The container actually contains the exact revision named in check evidence. |
+| 6.6 | Execute Layer 1 build/unit commands (`tsc`, `vitest`, `pytest`, `npm run build`); capture exit status, bounded stdout/stderr, durations and environment identity. Make `offline` vs `deps` network mode explicit. | Checks run the project's real toolchain with zero leaked credentials or arbitrary language whitelists. |
+| 6.7 | Inspect tracked source changes caused by commands (e.g., formatters/generators). Export/reconcile them into `/data/candidates/<candidate_id>/`, compute the settled revision, and require checks against that settled digest before apply. | A check receipt for older bytes is never stamped onto modified source. |
+| 6.8 | Implement Layer 2 + Layer 3 GUI verification: run programmatic headless Playwright scripts (with `page.clock`, keyboard/mouse/blur input, console/page-error checks, `<canvas>` pixel diffs, and keyframe PNG export) inside the check container, plus an optional loopback/internal preview route for deliberate Playwright MCP / Flash visual inspection tied to `candidate_digest`. | Interactive web apps and `<canvas>` games (such as Tetris) are verified end-to-end at millisecond precision without Windows-MCP or host desktop contention. |
+| 6.9 | Freeze the complete checked candidate/change set for application. Preflight original root/identity, unmodified relevant baseline inputs, target preconditions and expected absence of new paths. | External host edits, deletions and new-file collisions block unsafe overwrite and require reconciliation/rechecks. |
+| 6.10 | Apply identified creates/updates/deletes through the existing `Workspace` boundary (honouring `review` HITL when configured). Recheck preconditions at each effect, record per-path progress and read back bytes/absence. Compare the resulting relevant manifest with the checked candidate revision. | Applied host files match the checked candidate; partial effects remain honest and visible. |
+| 6.11 | Recover after failures between application and recording/readback. Inspect each uncertain target before continuation. Clean up only containers/candidates carrying verified AXIOM ownership labels. | Restart never blindly reapplies an unknown write or deletes unrelated containers/files. |
+| 6.12 | Run real small-project acceptance: a coding fixture (binary asset + explicit delete + source-mutating command + host-edit collision + partial apply) AND a web/canvas GUI fixture (TypeScript build + Playwright `page.clock` input/canvas test + keyframe screenshot). | The complete 3-layer coding + GUI verification + apply path is proven with real Docker and Chromium. |
 
 ### Concrete workspace and check rules
 
@@ -745,19 +759,25 @@ The user can build or modify a project, inspect its candidate, see meaningful ch
 - **Checked resulting project:** application uses the complete checked change set. Applying a subset requires constructing and checking that resulting candidate first. Final relevant-manifest comparison accompanies per-path readback.
 - **Partial application:** individual writes may use supported safe replacement primitives, but a multi-file operation is not automatically atomic. Report applied paths, failed paths and uncertainty.
 
-### Initial files to add
+### Initial files to add (2-part delivery: 6A foundation + 6B runtime/GUI/apply)
+
+**Baseline:** Phase 5 is committed to git before Phase 6 edits begin. Pre-built local check images (`docker/Dockerfile.check-python` and `docker/Dockerfile.check-web`) are included so `--pull never` and `--network none` work reproducibly.
 
 ```text
-src/axiom/sandbox.py                    # Owned Docker create/sync/check/preview/cleanup, with revision-bound results.
-tests/test_sandbox.py                   # Manifests, binary transfer, command changes, cancellation and owned cleanup.
-tests/fixtures/coding_project/          # Small synthetic project with source, test command and real fixture asset bytes.
+# Part 6A — Standalone Snapshot, Host Docker Runner & Check Images (zero runtime/chat impact)
+docker/Dockerfile.check-python          # Pre-built local Python 3.12 + pytest + ruff check image.
+docker/Dockerfile.check-web             # Pre-built local Node 22 + Playwright + Chromium check image.
+src/axiom/snapshot.py                   # Deterministic byte manifests, tar pack/unpack, exclusions & digest checks.
+src/axiom/sandbox_runner.py             # Narrow loopback host HTTP runner executing hardened Docker CLI calls.
+src/axiom/sandbox.py                    # Async client for preflight, tar-sync/exec, keyframe collection & preview.
+tests/fixtures/coding_project/          # Small synthetic project with source, test command, GUI test & real asset bytes.
+tests/test_sandbox.py                   # Offline + opt-in Docker tests for manifests, runner, hardening, GUI & cleanup.
+
+# Part 6B — Candidate Workspace, SQLite Receipts, Runtime Tools, Apply & Acceptance
+# (Extends existing modules cleanly without disrupting Phases 0–5)
 ```
 
-**Extend:** `workspace.py` for candidates/manifests/freshness/application; `records.py`/`storage.py` for candidate and per-path/check evidence; `test_documents_and_coding.py` for integration cases; `test_browser_desktop.py` for real preview acceptance; project skill for the actual coding operations.
-
-**Conditional addition:** `src/axiom/snapshot.py` if manifest/copy/verification helpers warrant an independent module. Its job is deterministic file evidence, not lifecycle or permission authority.
-
-Add the small trusted executor entry point/Compose or Windows-host configuration when implementing step 6.0. It executes the existing narrow sandbox operations; it does not own another planning loop. Verify its authentication, privileges, snapshot transfer and owned cleanup before acceptance.
+**Part 6B extends:** `records.py`/`storage.py` (additive schema migration for `axiom_candidates` and `axiom_candidate_checks`); `workspace.py` (`/workspace/` route in `CompositeBackend`, base freshness preflight, explicit delete, per-path verified apply & readback); `config.py`/`compose.yaml`/`.env.example` (`SandboxRunnerConfig` URL/token, gracefully disabled if unset); `runtime.py` (5 narrow candidate tools, review HITL on `apply_candidate`, checkpoint hash safety); `skills/project-work/SKILL.md` (coding + conditional Layer 2 GUI workflow); `tests/test_documents_and_coding.py` (end-to-end integration + recovery).
 
 Do not create a folder full of empty sandbox providers. E2B or a fully in-container SDK backend would be a later deliberate replacement/extension with its own acceptance.
 
@@ -963,17 +983,17 @@ These scenarios grow with their owning phase and remain after it. Use real model
 | Real landing page | 6 | Actual supplied assets, relevant command results, browser interactions/screenshots and applied-byte evidence. |
 | Fresh setup and ordinary daily recovery | 7 | Documented launch/data/resource behaviour matches real observations. |
 
-### 16.2 Current implementation status — 6 December 2026
+### 16.2 Current implementation status — 14 December 2026
 
 | Phase | Planning status | AXIOM implementation/acceptance status |
 |---|---|---|
 | 0 | Implemented against this guide. | Complete and tested; see [evidence](docs/compatibility.md). |
 | 1 | Implemented against this guide and [design](docs/phase-1-design.md). | Complete and tested for durable chat, providers, restart/reconnect, and model switching; see [evidence](docs/compatibility.md#phase-1-status--7-november-2026). |
 | 2 | Implemented against this guide and [design](docs/phase-2-design.md). | Complete and tested; user verified the Windows folder workflow. |
-| 3 | Implemented against this guide. | Complete and tested; scoped exact history and source lifecycle are ready for Phase 5. |
+| 3 | Implemented against this guide. | Complete and tested; scoped exact history and source lifecycle verified. |
 | 4 | Implemented against this guide and [Phase 4 acceptance record](docs/Phase-4_initial_discussion.md). | Complete and tested across 4A MCP/browser, 4B Windows MCP, and 4C domain tools and research skills. |
-| 5 | Detailed implementation plan in this guide. | Next; not started. Source-backed memory, durable publication/recovery, and extraction-quality acceptance remain. |
-| 6 | Detailed implementation plan in this guide. | Planned; candidate coding, Docker checks, and verified application remain. |
+| 5 | Implemented against this guide and [Phase 5 record](docs/phase-5-implementation.md). | Complete and tested offline (67 tests) and live across multi-chat builds, including post-live hardening. |
+| 6 | Locked design in this guide and [research baseline](AXIOM_research.md). | Next; candidate coding, narrow host Docker runner, 3-layer logic + Playwright GUI + visual verification, and verified application. |
 | 7 | Qualification and optional adapter proposals. | Planned; extensions require selection. |
 
 Statuses through Phase 4 reflect the user's completion and testing confirmation and the implementation records linked above. Existing AARHA tests/results are references, not AXIOM passes.

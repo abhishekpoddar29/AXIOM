@@ -2,16 +2,16 @@
 
 **Research date:** 4 November 2026, Asia/Kolkata.  
 **Deployment amendment:** 6 November 2026 — user direction adds a maintained AXIOM application container and Docker Compose from Phase 0; the phase guide carries the implementation details.  
-**Project status (6 December 2026):** Phases 0–4 are complete and have been tested, including Phase 4A MCP/browser, 4B Windows MCP, and 4C research and personal tools. Phase 5, source-backed derived memory, is next and has not started. Phases 6–7 remain planned. See [Phase 4 implementation and acceptance](docs/Phase-4_initial_discussion.md) and [compatibility evidence](docs/compatibility.md).
+**Project status (14 December 2026):** Phases 0–5 are complete and tested, including Phase 4A MCP/browser, 4B Windows MCP, 4C research/personal tools, and Phase 5 source-backed derived memory (LangMem + `AsyncSqliteStore`, verified both offline and in live multi-chat production). Phase 6 (candidate coding, isolated Docker checks, 3-layer GUI verification, and freshness-checked application) is locked and next. Phase 7 remains planned. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), and [compatibility evidence](docs/compatibility.md).
 **Purpose:** preserve AARHA's useful capabilities while replacing its competing execution paths with maintained components and a small amount of application code.
 
 ### Current project position
 
 | State | Phases | Summary |
 |---|---|---|
-| Complete and tested | 0–4 | Runnable durable AXIOM core, scoped project files and approvals, exact project history, MCP foundation, browser automation, Windows desktop integration, and the selected research, weather, news, Gmail-read, and Calendar-read tools. |
-| Next | 5 | Add source-backed derived memory with LangMem candidates, validated publication, and restart-safe recovery. |
-| Planned | 6–7 | Candidate coding and verified application, followed by daily-use qualification and individually selected extensions. |
+| Complete and tested | 0–5 | Runnable durable AXIOM core, React workspace, scoped project files and approvals, exact FTS5 project history, MCP foundation, browser/Windows/web/Google integrations, and source-backed LangMem derived memory. |
+| Next (locked) | 6 | Candidate coding (`/workspace/` vs `/project/`), narrow host Docker runner, 3-layer logic + programmatic Playwright GUI + visual verification, and freshness-checked application. |
+| Planned | 7 | Daily-use qualification and individually selected extensions. |
 
 This is the current delivery status. The historical research notes below describe what had or had not been verified when the research was first written; they do not override later implementation and acceptance evidence.
 
@@ -479,11 +479,25 @@ This workflow needs a few concrete operations: create/open candidate, execute ch
 
 A check result is tied to its candidate digest. Subsequent candidate edits require rechecking affected work. Host changes during testing require reconciliation before application. Multi-file writes may leave partial effects if interrupted; report committed paths and uncertainty instead of inventing atomic rollback.
 
-### Docker decision
+### Docker and 3-layer GUI verification decision (locked 14 December 2026)
 
-Compose maintains the AXIOM application container from Phase 0. DeepAgents supplies sandbox interfaces but does not provision the separate generated-code execution environment. In Phase 6, expose a narrow check operation through an explicitly verified trusted engine connector, preferably a host/sidecar runner, and reuse lifecycle/snapshot functions. The default app has no Docker socket. Candidate transfer must respect daemon-host path semantics; an app-container path is not automatically a sibling bind source. SDK tools own candidate editing. [Sandbox interfaces](https://docs.langchain.com/oss/python/deepagents/sandboxes)
+Compose maintains the AXIOM application container from Phase 0. DeepAgents supplies sandbox interfaces but does not provision the separate generated-code execution environment. In Phase 6, expose a narrow check operation through an explicitly verified trusted host runner (`axiom.sandbox_runner`, loopback-bound with bearer token `AXIOM_SANDBOX_TOKEN`, matching the proven `windows_connector` trust pattern) and reuse lifecycle/snapshot functions. The default app has no Docker socket. Candidate snapshots transfer via bounded tar streams verified by SHA-256 manifest digests rather than host bind mounts, avoiding Windows-host versus Linux-container path mismatches. SDK tools own candidate editing. [Sandbox interfaces](https://docs.langchain.com/oss/python/deepagents/sandboxes)
 
-Network/dependency availability is explicit environment configuration. A permanently offline container cannot install arbitrary project dependencies. Use prepared images/cache or deliberately enabled dependency access. Generated-code containers should not inherit model credentials, mount the user's entire home or receive the Docker socket.
+**3-layer verification boundary (separating the LLM brain from fast programmatic hands):**
+
+| Layer | Mechanism and runtime | Latency / precision | What it verifies |
+|---|---|---|---|
+| **1. Core logic & build** | Project commands (`tsc`, `npm run build`, `vitest`, `pytest`, `ruff`) inside an isolated Docker check container | `<1 ms` per tick | Compilation, type safety, deterministic game/business rules, dependency resolution, and build artifacts. |
+| **2. Automated GUI & input harness** | Programmatic headless Playwright script (using `page.clock.install()` + `fastForward(ms)`, real keyboard/mouse/blur/viewport events, DOM/HUD/`localStorage` assertions, console/page-error checks, and `<canvas>` pixel diffs) executed inside the check container against the candidate build | `1–16 ms` deterministic virtual-clock precision | Real-time interaction (e.g., 167 ms DAS, 33 ms ARR, 500 ms lock delay, pause/blur, state transitions), zero runtime/console errors, and keyframe PNG capture bound to the exact `candidate_digest`. |
+| **3. Deliberate visual inspection** | Existing Playwright MCP (Phase 4A) against the candidate's isolated preview route and/or vision-model review (DeepSeek Flash) of Layer 2 keyframe PNGs | Seconds (deliberate) | Visual layout, alignment, clipping, contrast, asset rendering, and responsive desktop/mobile quality. |
+
+**Explicit non-goal — no Windows-MCP or 50 ms LLM vision loop for GUI QA:**
+- Windows-MCP is **not** used for automated web/game GUI testing in Phase 6. An LLM vision-action loop over Windows-MCP takes ~1.5–5 seconds per step (30–100× too slow for real-time input loops), Windows UI Automation treats `<canvas>` elements as opaque rectangles, and physical desktop takeover disrupts the user's mouse/keyboard and introduces OS notification flakiness. Windows-MCP remains dedicated to human-speed signed-in Windows tasks.
+- For native non-browser Python/SDL GUI apps (such as `pygame`), the analogous Layer 2 headless container pattern applies (`SDL_VIDEODRIVER=dummy` + programmatic event injection + saved PNG keyframes).
+
+**Containment and network boundaries:**
+- Check containers enforce `--pull never` (pre-approved local images), `--cap-drop ALL`, `--security-opt no-new-privileges=true`, `--read-only`, `--memory`, `--cpus`, `--pids-limit`, non-root user, bounded `--tmpfs /workspace` and `/tmp`, ownership labels (`io.axiom.managed=true`, `io.axiom.candidate=<id>`), zero host mounts, and zero inherited secrets (`DEEPSEEK_API_KEY`, OAuth tokens, and connector tokens never enter check containers).
+- Network/dependency availability is an explicit per-check mode: `offline` (`--network none`, default for pure tests/builds) versus explicit `deps` (dependency install into an isolated cache) or a private internal preview endpoint bound only to loopback/internal Compose network. Never grant unrestricted host networking.
 
 Docker Desktop requires a supported Windows/WSL setup and is free only under its applicable terms. Personal use and qualifying small businesses can use it without a subscription; do not describe it as universally free. [Windows requirements](https://docs.docker.com/desktop/setup/install/windows-install/), [license terms](https://docs.docker.com/subscription-billing/desktop-license/)
 

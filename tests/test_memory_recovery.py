@@ -749,7 +749,7 @@ async def test_phase4_windows_task_pending_review_resumes_after_phase5_upgrade(s
         await idle(reopened)
         assert (await reopened.store.get_run(run.id)).status == "completed"
         assert (project_root(cfg) / "safePaw.md").read_text() == "# SafePaw\n"
-        assert SCHEMA_VERSION == 8
+        assert SCHEMA_VERSION >= 8
 
 
 async def test_extraction_disables_thinking_blocks_assistant_contamination_and_ranks_multiterm_search(
