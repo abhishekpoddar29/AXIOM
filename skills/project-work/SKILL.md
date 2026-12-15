@@ -111,7 +111,10 @@ and multi-file code changes. Ordinary Markdown/spec document saves continue to u
   CLI/backend/library projects stop at Layer 1.
 - Never use Windows-MCP for automated web or game GUI testing. Use `preview_candidate`
   plus Playwright MCP (Layer 3) or inspect Layer 2 keyframe screenshots when visual
-  layout verification is needed.
+  layout verification is needed. When calling `preview_candidate`, always bind the
+  server to `0.0.0.0` inside the container (e.g. `--host 0.0.0.0`, since Docker already
+  restricts the host port to `127.0.0.1`) and pass `path` (e.g. `path="/tetris.html"`)
+  when the entry document is not `index.html`.
 - Call `apply_candidate` only after the current `candidate_digest` has a passing check
   receipt. Report exact applied/deleted paths and digests from receipts, or report
   freshness conflicts / partial-apply states honestly. Call `discard_candidate` if

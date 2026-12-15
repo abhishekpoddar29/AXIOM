@@ -58,6 +58,7 @@ class StubSandboxClient(SandboxClient):
         collect_keyframes: bool = False,
         preserve_caches: bool = True,
         container_id: str | None = None,
+        on_event=None,
     ) -> CheckExecutionResult:
         if self.unavailable:
             raise SandboxUnavailableError("Sandbox runner offline.")
@@ -72,6 +73,20 @@ class StubSandboxClient(SandboxClient):
             }
         )
         before = build_manifest(candidate_dir)
+        if on_event is not None:
+            await on_event({"type": "stage", "stage": "tar_streaming", "archive_bytes": 2048, "file_count": len(before.files)})
+            await on_event({"type": "stage", "stage": "digest_verified", "verified_digest": before.digest})
+            await on_event({"type": "stage", "stage": "executing", "command": command})
+            await on_event({"type": "log", "stream": "stdout", "text": "Running stub check...\n"})
+            if collect_keyframes and layer == "gui":
+                await on_event(
+                    {
+                        "type": "frame",
+                        "name": "01_title.png",
+                        "sha256": hashlib.sha256(SAMPLE_PNG).hexdigest(),
+                        "data_b64": base64.b64encode(SAMPLE_PNG).decode("ascii"),
+                    }
+                )
         if self.mutate_file is not None:
             rel, content = self.mutate_file
             self.mutate_file = None
@@ -112,17 +127,19 @@ class StubSandboxClient(SandboxClient):
         command: str,
         *,
         port: int = 4173,
+        path: str = "/",
         image: str = "web",
         container_id: str | None = None,
-        ready_timeout_seconds: float = 10.0,
+        ready_timeout_seconds: float = 15.0,
     ) -> PreviewHandle:
         self.preview_started = True
+        suffix = "" if path == "/" else (path if path.startswith("/") else f"/{path}")
         return PreviewHandle(
             container_id=container_id or ("c" * 64),
             host_port=54173,
             reachable=True,
-            host_url="http://127.0.0.1:54173",
-            container_url="http://host.docker.internal:54173",
+            host_url=f"http://127.0.0.1:54173{suffix}",
+            container_url=f"http://host.docker.internal:54173{suffix}",
         )
 
     async def stop_preview(self, container_id: str, candidate_id: str) -> None:
@@ -232,10 +249,15 @@ async def test_full_candidate_coding_3layer_review_and_verified_apply(tmp_path: 
                     "collect_keyframes": True,
                 },
             ),
-            # Optional Layer 3 preview start & stop
+            # Optional Layer 3 preview start & stop (with custom path)
             step(
                 "preview_candidate",
-                {"action": "start", "command": "npx vite preview --port 4173", "port": 4173},
+                {
+                    "action": "start",
+                    "command": "npx vite preview --host 0.0.0.0 --port 4173",
+                    "port": 4173,
+                    "path": "/tetris.html",
+                },
             ),
             step("preview_candidate", {"action": "stop"}),
             # Apply candidate (triggers review HITL in review mode!)
@@ -326,9 +348,17 @@ async def test_full_candidate_coding_3layer_review_and_verified_apply(tmp_path: 
             for s in gui_sources
         )
 
-        # Verify owned container was cleaned up after apply
+        # Verify owned container was cleaned up after apply & sandbox inspector snapshot recorded
         assert len(stub.cleaned) >= 1
         assert await runtime.store.active_candidate(project.id, chat.thread_id) is None
+        sb_view = final_view["sandbox"]
+        assert sb_view is not None
+        assert sb_view["status"] == "applied"
+        assert sb_view["streaming"] is False
+        assert len(sb_view["frames"]) == 1
+        assert sb_view["frames"][0]["name"] == "01_title.png"
+        assert "Running stub check" in sb_view["logs"]
+        assert len(sb_view["checks"]) == 2
 
 
 # ---------------------------------------------------------------------------

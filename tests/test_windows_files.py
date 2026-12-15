@@ -144,3 +144,27 @@ async def test_search_skips_protected_folders_and_enforces_bounds(connector):
     ]
     with pytest.raises(WorkspaceError, match="4 MiB"):
         await service.dispatch("snapshot", {**scope, "path": "large.md"})
+
+
+async def test_nested_parent_directories_are_created_safely_without_following_links(
+    connector, tmp_path
+):
+    service, root, _state, grant = connector
+    nested = "src/audio/sfx.ts"
+    assert await service.dispatch(
+        "snapshot", {"grant_id": grant["grant_id"], "path": nested, "missing": True}
+    ) is None
+    created = await service.dispatch("apply", write_request(grant, nested, b"export const ok = 1;\n"))
+    assert created["identity"] is not None
+    assert (root / "src" / "audio" / "sfx.ts").read_bytes() == b"export const ok = 1;\n"
+
+    # Symlink parent must still be rejected before any nested mkdir occurs.
+    outside = tmp_path / "ext-nested"
+    outside.mkdir()
+    try:
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(WorkspaceError):
+        await service.dispatch("apply", write_request(grant, "linked/deep/escape.ts", b"no"))
+    assert not (outside / "deep").exists()

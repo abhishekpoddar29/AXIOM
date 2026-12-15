@@ -2,7 +2,7 @@
 
 **Draft date:** 5 November 2026, Asia/Kolkata.  
 **Deployment amendment:** 6 November 2026 — maintain the AXIOM application image and Docker Compose setup from Phase 0.  
-**Status (14 December 2026):** Phases 0–5 are complete and tested. Phase 4 covers MCP/browser (4A), Windows MCP (4B), and research/weather/read-only Google tools (4C). Phase 5 delivers source-backed derived project memory (`LangMem` + `AsyncSqliteStore` + coalescing worker + live hardening). Phase 6 (candidate coding, trusted Docker check runner, 3-layer logic + programmatic Playwright GUI + visual verification, and freshness-checked apply) is locked and next; Phase 7 remains planned. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), and [compatibility evidence](docs/compatibility.md).
+**Status (15 December 2026):** Phases 0–6 are complete and tested. Phase 4 covers MCP/browser (4A), Windows MCP (4B), and research/weather/read-only Google tools (4C). Phase 5 delivers source-backed derived project memory (`LangMem` + `AsyncSqliteStore` + coalescing worker + live hardening). Phase 6 delivers the durable `/workspace/` candidate workbench, narrow host Docker runner (`axiom.sandbox_runner`, zero Docker socket in `axiom`), pre-built local check images (`axiom-check-python`, `axiom-check-web`), 3-layer logic + on-demand Playwright virtual-clock GUI + visual verification, the **Live Sandbox Inspector** React UI (real-time NDJSON streaming, terminal, GUI filmstrip, diff, HTTP-verified loopback preview), freshness-checked byte-exact apply, and safe nested directory creation in both `windows_files.py` and `workspace.py`. Phase 7 remains planned. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), [Phase 6 implementation](docs/phase-6-implementation.md), [Run guide](Axiom_run_guide.md), and [compatibility evidence](docs/compatibility.md).
 **Architecture baseline:** [AXIOM_research.md](AXIOM_research.md).  
 **Reference codebase:** [AARHA](../aarha_local/), retained intact.
 
@@ -621,7 +621,7 @@ The configured sidecars negotiate and execute actual calls. Browser state persis
 
 ## 11. Phase 5 — source-backed derived memory
 
-**Status (6 December 2026): NEXT PHASE; not started.** Begin with the 5.1–5.3 schema, store setup, and candidate-extraction boundary below. Phase 3's exact source archive and correction/deletion lifecycle are available as prerequisites. Keep the existing exact-history tools usable throughout implementation.
+**Status (15 December 2026): Complete and verified.** See [Phase 5 implementation](docs/phase-5-implementation.md) for shipped modules, live multi-chat hardening, and verification evidence.
 
 ### Why this phase exists
 
@@ -701,6 +701,8 @@ The PostgreSQL-proposed/SQLite-accepted/failed-build fixture produces correct cu
 [Memory worker](../aarha_local/src/aarha/memory/worker.py), [summary validation](../aarha_local/src/aarha/memory/summarization.py), [outcome projection](../aarha_local/src/aarha/memory/session.py), [saved-candidate ledger](../aarha_local/src/aarha/persistence/distillation_job_repository.py), [canonical ingestion](../aarha_local/src/aarha/memory/ingestion.py). These are behavioural/recovery references; the official store and LangMem replace substantial implementation.
 
 ## 12. Phase 6 — candidate coding, Docker checks and application
+
+**Status (15 December 2026): Complete and verified (Parts 6A, 6B & 6C).** Shipped and live-verified end-to-end (including full Tier-3 TypeScript/Canvas Tetris build, 16/16 unit tests, 23/23 Playwright GUI assertions, Live Sandbox Inspector streaming UI, HTTP-verified loopback preview, verified SHA-256 apply, and safe nested directory creation). See [Phase 6 implementation](docs/phase-6-implementation.md).
 
 ### Why this phase exists
 
@@ -983,18 +985,18 @@ These scenarios grow with their owning phase and remain after it. Use real model
 | Real landing page | 6 | Actual supplied assets, relevant command results, browser interactions/screenshots and applied-byte evidence. |
 | Fresh setup and ordinary daily recovery | 7 | Documented launch/data/resource behaviour matches real observations. |
 
-### 16.2 Current implementation status — 14 December 2026
+### 16.2 Current implementation status — 15 December 2026
 
 | Phase | Planning status | AXIOM implementation/acceptance status |
 |---|---|---|
 | 0 | Implemented against this guide. | Complete and tested; see [evidence](docs/compatibility.md). |
 | 1 | Implemented against this guide and [design](docs/phase-1-design.md). | Complete and tested for durable chat, providers, restart/reconnect, and model switching; see [evidence](docs/compatibility.md#phase-1-status--7-november-2026). |
-| 2 | Implemented against this guide and [design](docs/phase-2-design.md). | Complete and tested; user verified the Windows folder workflow. |
+| 2 | Implemented against this guide and [design](docs/phase-2-design.md). | Complete and tested; user verified the Windows folder workflow (extended in Dec 2026 with safe nested directory creation). |
 | 3 | Implemented against this guide. | Complete and tested; scoped exact history and source lifecycle verified. |
 | 4 | Implemented against this guide and [Phase 4 acceptance record](docs/Phase-4_initial_discussion.md). | Complete and tested across 4A MCP/browser, 4B Windows MCP, and 4C domain tools and research skills. |
 | 5 | Implemented against this guide and [Phase 5 record](docs/phase-5-implementation.md). | Complete and tested offline (67 tests) and live across multi-chat builds, including post-live hardening. |
-| 6 | Locked design in this guide and [research baseline](AXIOM_research.md). | Next; candidate coding, narrow host Docker runner, 3-layer logic + Playwright GUI + visual verification, and verified application. |
-| 7 | Qualification and optional adapter proposals. | Planned; extensions require selection. |
+| 6 | Implemented against this guide and [Phase 6 record](docs/phase-6-implementation.md). | Complete and verified across Parts 6A, 6B, and 6C: offline + live Docker tests passing, Live Sandbox Inspector UI + HTTP-verified loopback preview + full live Tier-3 Tetris build/test/apply confirmed. |
+| 7 | Qualification and optional adapter proposals. | Next (planned); extensions require user selection. |
 
 Statuses through Phase 4 reflect the user's completion and testing confirmation and the implementation records linked above. Existing AARHA tests/results are references, not AXIOM passes.
 

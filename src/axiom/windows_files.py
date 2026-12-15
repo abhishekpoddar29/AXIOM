@@ -283,7 +283,9 @@ class WindowsFiles:
         return path
 
     @contextmanager
-    def _directories(self, path: Path, *, under: Path | None = None) -> Iterator[int | None]:
+    def _directories(
+        self, path: Path, *, under: Path | None = None, create: bool = False
+    ) -> Iterator[int | None]:
         base = Path(path.anchor) if under is None else under
         handle = None
         with ExitStack() as stack:
@@ -292,6 +294,11 @@ class WindowsFiles:
             current = base
             for part in path.relative_to(base).parts:
                 current /= part
+                if create and under is not None:
+                    try:
+                        os.mkdir(current)
+                    except FileExistsError:
+                        pass
                 if self._windows is None:
                     _safe_info(current, directory=True)
                 else:
@@ -332,8 +339,8 @@ class WindowsFiles:
 
     def _snapshot(self, root: Path, relative: str, *, missing: bool) -> tuple[bytes, dict] | None:
         path = root.joinpath(*relative.split("/"))
-        with self._directories(path.parent, under=root):
-            try:
+        try:
+            with self._directories(path.parent, under=root):
                 if self._windows is not None:
                     with self._windows.opened(path) as handle:
                         return self._windows.read(handle), self._windows.identity(handle)
@@ -352,10 +359,10 @@ class WindowsFiles:
                 if _identity(_safe_info(path)) != _identity(after):
                     raise WorkspaceError("The selected file was replaced while reading.")
                 return data, _identity(current)
-            except FileNotFoundError:
-                if not missing:
-                    raise
-                return None
+        except FileNotFoundError:
+            if not missing:
+                raise
+            return None
 
     def _apply(self, root: Path, body: dict) -> dict:
         relative = _path_key(body.get("path"))
@@ -374,7 +381,7 @@ class WindowsFiles:
         if delete and (before is None or body.get("data") is not None):
             raise WorkspaceError("File deletion requires a current file and no replacement data.")
         data = b"" if delete else _decoded(body.get("data"))
-        with self._directories(path.parent, under=root):
+        with self._directories(path.parent, under=root, create=(not delete and before is None)):
             if self._windows is not None:
                 with self._windows.opened(
                     path, write=not delete, create=before is None, delete=delete

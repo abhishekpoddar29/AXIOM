@@ -162,6 +162,7 @@ class FakeDockerCLI(DockerCLI):
         timeout: float = 30.0,
         output_limit: int = 4 * 1024 * 1024,
         check: bool = True,
+        on_chunk=None,
     ) -> ProcessResult:
         self.calls.append(arguments)
         cmd = arguments[:2]
@@ -206,17 +207,19 @@ class FakeDockerCLI(DockerCLI):
             if "-i" in arguments and "tar" in arguments and "-xf" in arguments:
                 cid = arguments[arguments.index("/workspace") + 1]
                 self.containers[cid]["tar"] = input_data or b""
+                self.containers[cid]["ran_exec"] = False
                 return ProcessResult(0, b"", b"")
             if "tar" in arguments and "-cf" in arguments and "/tmp/axiom-keyframes" not in " ".join(arguments):
                 cid = arguments[arguments.index("/workspace") + 1]
                 # Pre-exec export returns stored tar; post-exec returns post_export_tar if set.
-                if self.post_export_tar and any(
-                    c[:2] == ("container", "exec") and "/bin/sh" in c and "-lc" in c
-                    for c in self.calls[:-1]
-                ):
+                if self.post_export_tar and self.containers[cid].get("ran_exec"):
                     return ProcessResult(0, self.post_export_tar, b"")
                 return ProcessResult(0, self.containers[cid]["tar"], b"")
             if "/bin/sh" in arguments and "-lc" in arguments:
+                cid = arguments[arguments.index("/workspace") + 1]
+                self.containers[cid]["ran_exec"] = True
+                if on_chunk is not None and self.exec_stdout:
+                    await on_chunk("stdout", self.exec_stdout)
                 return ProcessResult(self.exec_exit_code, self.exec_stdout, self.exec_stderr)
             if "/tmp/axiom-keyframes" in " ".join(arguments):
                 return ProcessResult(0, self.keyframes_tar, b"")
@@ -324,6 +327,28 @@ async def test_runner_http_auth_ownership_and_sync_exec() -> None:
         assert len(data["keyframes"]) == 1
         assert data["keyframes"][0]["name"] == "01_title.png"
         assert data["keyframes"][0]["sha256"] == hashlib.sha256(SAMPLE_PNG).hexdigest()
+
+        # Streaming NDJSON endpoint emits stages, keyframes, and final result
+        stream_res = await client.post(
+            "/v1/sync_and_exec_stream",
+            json={
+                "container_id": cid,
+                "candidate_id": "cand-1",
+                "command": "node verify_gui.mjs",
+                "tar_b64": base64.b64encode(bundle.archive).decode("ascii"),
+                "manifest": bundle.manifest.to_dict(),
+                "collect_keyframes": True,
+            },
+            headers=headers,
+        )
+        assert stream_res.status_code == 200
+        events = [json.loads(line) for line in stream_res.text.splitlines() if line.strip()]
+        stages = [ev["stage"] for ev in events if ev.get("type") == "stage"]
+        assert "tar_streaming" in stages
+        assert "digest_verified" in stages
+        assert "executing" in stages
+        assert any(ev.get("type") == "frame" and ev.get("name") == "01_title.png" for ev in events)
+        assert any(ev.get("type") == "result" and ev["data"]["passed"] is True for ev in events)
 
         # Cleanup removes owned container cleanly
         rm_res = await client.post(

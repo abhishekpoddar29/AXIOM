@@ -9,6 +9,7 @@ export type Workspace = {
   mounts: Mount[];
   default_model: string;
   windows_tasks?: boolean;
+  sandbox_enabled?: boolean;
 };
 export type Binding = {
   mount_id: string | null;
@@ -91,6 +92,67 @@ export type Message = {
   source_id?: string;
   revision?: number;
 };
+export type SandboxStage = {
+  stage: string;
+  label: string;
+  status: "running" | "done" | "failed";
+  detail?: string;
+  at?: string;
+};
+export type SandboxFrame = {
+  id: string;
+  name: string;
+  sha256: string;
+  url: string;
+};
+export type SandboxDiff = {
+  created: string[];
+  updated: string[];
+  deleted: string[];
+};
+export type SandboxPreview = {
+  host_url: string;
+  reachable: boolean;
+  port: number;
+  command: string;
+  hint?: string | null;
+};
+export type SandboxCheckSummary = {
+  id: string;
+  layer: string;
+  command: string;
+  passed: boolean;
+  exit_code: number | null;
+  duration_ms: number;
+  settled_digest: string;
+  network_mode: string;
+  image: string;
+  keyframe_count: number;
+};
+export type SandboxState = {
+  candidate_id: string | null;
+  status: string;
+  active: boolean;
+  streaming: boolean;
+  stage: string;
+  stages: SandboxStage[];
+  image: string | null;
+  layer: string | null;
+  network_mode: string | null;
+  command: string | null;
+  candidate_digest: string | null;
+  verified_digest: string | null;
+  file_count: number;
+  archive_bytes: number;
+  exit_code: number | null;
+  duration_ms: number | null;
+  logs: string;
+  frames: SandboxFrame[];
+  diff: SandboxDiff;
+  preview: SandboxPreview | null;
+  checks: SandboxCheckSummary[];
+  updated_at?: string;
+};
 export type Snapshot = {
   chat: Chat;
   messages: Message[];
@@ -102,8 +164,14 @@ export type Snapshot = {
   can_resume: boolean;
   project_binding: Binding | null;
   pending_review: Review | null;
+  sandbox?: SandboxState | null;
 };
-export type Live = { run_id: string; text: string; work_trace: WorkTrace };
+export type Live = {
+  run_id: string;
+  text: string;
+  work_trace: WorkTrace;
+  sandbox?: SandboxState | null;
+};
 
 export const API = "/api/v1";
 export const chatPath = (id: string) => `/chats/${encodeURIComponent(id)}`;

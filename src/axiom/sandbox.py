@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
+import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,6 +75,7 @@ class PreviewHandle:
     reachable: bool
     host_url: str
     container_url: str
+    hint: str | None = None
 
 
 class SandboxClient:
@@ -126,6 +130,80 @@ class SandboxClient:
                     if not isinstance(data, dict):
                         raise SandboxError(f"Sandbox runner {action} returned unexpected payload.")
                     return data
+        except SandboxError:
+            raise
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise SandboxUnavailableError(
+                f"Cannot reach sandbox runner at {self._base_url}: {type(exc).__name__}."
+            ) from exc
+
+    async def _post_stream(
+        self,
+        action: str,
+        payload: dict[str, Any],
+        *,
+        on_event: Callable[[dict[str, Any]], Awaitable[None] | None],
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Stream NDJSON events from the runner; returns None on 404 to allow non-stream fallback."""
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+        }
+        client_timeout = aiohttp.ClientTimeout(total=timeout or self._request_timeout)
+
+        async def _notify(ev: dict[str, Any]) -> None:
+            res = on_event(ev)
+            if inspect.isawaitable(res):
+                await res
+
+        try:
+            async with aiohttp.ClientSession(timeout=client_timeout) as session:
+                async with session.post(
+                    f"{self._base_url}/v1/{action}", json=payload, headers=headers
+                ) as response:
+                    if response.status == 404:
+                        return None
+                    if response.status == 503:
+                        data = await response.json(content_type=None)
+                        detail = data.get("detail") if isinstance(data, dict) else str(data)
+                        raise SandboxUnavailableError(str(detail or "Sandbox runner unavailable."))
+                    if response.status >= 400:
+                        data = await response.json(content_type=None)
+                        detail = data.get("detail") if isinstance(data, dict) else str(data)
+                        raise SandboxError(
+                            f"Sandbox runner {action} failed ({response.status}): {detail}"
+                        )
+                    final_result: dict[str, Any] | None = None
+                    buf = bytearray()
+                    async for chunk in response.content.iter_any():
+                        buf.extend(chunk)
+                        while (nl := buf.find(b"\n")) != -1:
+                            line = bytes(buf[:nl]).strip()
+                            del buf[: nl + 1]
+                            if not line:
+                                continue
+                            event = json.loads(line.decode("utf-8"))
+                            kind = event.get("type")
+                            if kind == "result":
+                                final_result = event.get("data")
+                            elif kind == "error":
+                                status_code = int(event.get("status_code", 500))
+                                detail = str(event.get("detail", "Sandbox execution failed."))
+                                if status_code == 503:
+                                    raise SandboxUnavailableError(detail)
+                                raise SandboxError(detail)
+                            else:
+                                await _notify(event)
+                    if buf.strip():
+                        event = json.loads(buf.decode("utf-8"))
+                        if event.get("type") == "result":
+                            final_result = event.get("data")
+                        elif event.get("type") == "error":
+                            raise SandboxError(str(event.get("detail", "Sandbox execution failed.")))
+                    if not isinstance(final_result, dict):
+                        raise SandboxError("Sandbox runner stream ended without a final result.")
+                    return final_result
         except SandboxError:
             raise
         except (aiohttp.ClientError, TimeoutError, OSError) as exc:
@@ -194,31 +272,71 @@ class SandboxClient:
         collect_keyframes: bool = False,
         preserve_caches: bool = True,
         container_id: str | None = None,
+        on_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> CheckExecutionResult:
         """Pack candidate_dir, verify SHA-256 in container, execute check, reconcile mutations."""
         if layer not in {"logic", "gui"}:
             raise SandboxError("Check layer must be 'logic' or 'gui'.")
+
+        async def _emit(ev: dict[str, Any]) -> None:
+            if on_event is not None:
+                res = on_event(ev)
+                if inspect.isawaitable(res):
+                    await res
+
+        resolved_img = self.resolve_image(image)
+        await _emit(
+            {
+                "type": "stage",
+                "stage": "packing",
+                "candidate_id": candidate_id,
+                "image": resolved_img,
+                "layer": layer,
+                "network_mode": network_mode,
+                "command": command,
+            }
+        )
         bundle = pack_directory(candidate_dir)
+        await _emit(
+            {
+                "type": "stage",
+                "stage": "packed",
+                "digest": bundle.manifest.digest,
+                "file_count": len(bundle.manifest.files),
+                "archive_bytes": len(bundle.archive),
+            }
+        )
         cid = container_id
         if not cid:
+            await _emit({"type": "stage", "stage": "creating_container", "image": resolved_img})
             cid = await self.create_container(
-                candidate_id, image=image, network_mode=network_mode
+                candidate_id, image=resolved_img, network_mode=network_mode
             )
 
-        res = await self._post(
-            "sync_and_exec",
-            {
-                "container_id": cid,
-                "candidate_id": candidate_id,
-                "command": command,
-                "tar_b64": base64.b64encode(bundle.archive).decode("ascii"),
-                "manifest": bundle.manifest.to_dict(),
-                "timeout_seconds": timeout_seconds,
-                "preserve_caches": preserve_caches,
-                "collect_keyframes": collect_keyframes,
-            },
-            timeout=timeout_seconds + 60.0,
-        )
+        req_payload = {
+            "container_id": cid,
+            "candidate_id": candidate_id,
+            "command": command,
+            "tar_b64": base64.b64encode(bundle.archive).decode("ascii"),
+            "manifest": bundle.manifest.to_dict(),
+            "timeout_seconds": timeout_seconds,
+            "preserve_caches": preserve_caches,
+            "collect_keyframes": collect_keyframes,
+        }
+        res: dict[str, Any] | None = None
+        if on_event is not None:
+            res = await self._post_stream(
+                "sync_and_exec_stream",
+                req_payload,
+                on_event=on_event,
+                timeout=timeout_seconds + 60.0,
+            )
+        if res is None:
+            res = await self._post(
+                "sync_and_exec",
+                req_payload,
+                timeout=timeout_seconds + 60.0,
+            )
         if res.get("verified_digest") != bundle.manifest.digest:
             raise SandboxError("Verified container digest did not match packed candidate digest.")
 
@@ -278,9 +396,10 @@ class SandboxClient:
         command: str,
         *,
         port: int = 4173,
+        path: str = "/",
         image: str = "web",
         container_id: str | None = None,
-        ready_timeout_seconds: float = 10.0,
+        ready_timeout_seconds: float = 15.0,
     ) -> PreviewHandle:
         """Ensure a preview-capable container has the latest snapshot and start preview server."""
         bundle = pack_directory(candidate_dir)
@@ -309,9 +428,10 @@ class SandboxClient:
                 "candidate_id": candidate_id,
                 "command": command,
                 "port": port,
+                "path": path,
                 "ready_timeout_seconds": ready_timeout_seconds,
             },
-            timeout=ready_timeout_seconds + 20.0,
+            timeout=ready_timeout_seconds + 25.0,
         )
         return PreviewHandle(
             container_id=cid,
@@ -319,6 +439,7 @@ class SandboxClient:
             reachable=bool(res.get("reachable", False)),
             host_url=str(res["host_url"]),
             container_url=str(res["container_url"]),
+            hint=res.get("hint") if isinstance(res.get("hint"), str) else None,
         )
 
     async def stop_preview(self, container_id: str, candidate_id: str) -> None:

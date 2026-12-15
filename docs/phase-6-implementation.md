@@ -40,6 +40,15 @@ Key design invariants preserved across both Parts 6A and 6B:
 | [`skills/project-work/SKILL.md`](../skills/project-work/SKILL.md) | Documents the candidate coding workflow, Layer 1 vs. on-demand Layer 2 GUI verification, and explicit exclusion of Windows-MCP for web/game GUI testing. |
 | [`tests/test_candidate_coding.py`](../tests/test_candidate_coding.py) | End-to-end integration tests covering config validation, full `/workspace/` + Layer 1/2/3 + review HITL + binary/delete apply, command source-mutation recheck enforcement, host-edit and new-file collision blocking, partial apply failure & honest recovery, graceful offline degradation, and Phase 5 (`v8`) → Phase 6 (`v9`) database upgrade. |
 
+### Part 6C — Full Live Sandbox Inspector UI (Real-Time Backend Visibility)
+
+| File | Responsibility |
+| --- | --- |
+| [`src/axiom/sandbox_runner.py`](../src/axiom/sandbox_runner.py) | Adds authenticated `/v1/sync_and_exec_stream` (`application/x-ndjson`) emitting real-time `stage` (`clearing` → `tar_streaming` → `verifying_digest` → `digest_verified` → `executing` → `reconciling`), live `stdout`/`stderr` `log` chunks, and live PNG-validated `frame` events as Playwright writes to `/tmp/axiom-keyframes/` — working even under `--network none`. |
+| [`src/axiom/sandbox.py`](../src/axiom/sandbox.py) | Streams NDJSON events via `on_event` callback (with clean fallback to `/v1/sync_and_exec` on non-streaming runners). |
+| [`src/axiom/runtime.py`](../src/axiom/runtime.py) & [`src/axiom/api.py`](../src/axiom/api.py) | Pushes live `sandbox` telemetry over AXIOM's existing chat SSE stream (`event: live` & `event: snapshot`), serves in-flight frames via `GET /api/v1/chats/{chat_id}/sandbox/frames/{frame_id}`, switches frame URLs to durable screenshots once persisted, reconstructs last sandbox receipts/frames from SQLite on reload, and exposes `sandbox_enabled` on `/api/v1/workspace`. |
+| [`ui/src/SandboxDrawer.tsx`](../ui/src/SandboxDrawer.tsx), [`ui/src/App.tsx`](../ui/src/App.tsx), [`ui/src/api.ts`](../ui/src/api.ts), [`ui/src/styles.css`](../ui/src/styles.css) | Adds the live pulsing **`Sandbox`** header button next to `Activity` and a 4-tab expandable **Sandbox Inspector** drawer: **Live** (pipeline stepper + auto-scrolling terminal + check receipts), **GUI Frames** (live viewer + clickable filmstrip with SHA-256), **Live Preview** (embedded `<iframe>` + reload/open-tab when `preview_candidate` runs), and **Diff** (`/workspace/` vs `/project/` file changes + digests). |
+
 ## Build & Run Commands
 
 ### 1. Build the Pre-Built Local Check Images (one-time, with Docker Desktop running)
@@ -77,7 +86,10 @@ $env:AXIOM_DOCKER_TESTS="1"; uv run --no-sync pytest -v tests/test_sandbox.py -k
 - `ruff check src tests`: **All checks passed** (`0` warnings/errors).
 - Offline verification suite (`test_sandbox.py`, `test_candidate_coding.py`, `test_documents_and_coding.py`, `test_tool_lifecycle.py`, `test_memory_recovery.py`, `test_project_continuity.py`, `test_api.py`, `test_storage.py`, `test_bootstrap.py`): **114 passed, 2 skipped, 0 failed** (`79.90s`; opt-in live Docker test and container-only mount test cleanly skipped while Docker Desktop is stopped on host).
 - Live Docker acceptance test (`AXIOM_DOCKER_TESTS=1`, `tests/test_sandbox.py::test_live_docker_layer1_python_and_layer2_playwright_gui`): **1 passed** — verified real `--pull never` / `--network none` / `--read-only` / `--cap-drop ALL` execution across both `axiom-check-python` (Layer 1 `pytest`) and `axiom-check-web` (native `exec` on `/workspace` tmpfs + Layer 2 virtual-clock Playwright `<canvas>` input/blur/pixel-diff + 3 SHA-256 verified PNG keyframes + owned container cleanup).
-- Post-Tetris live-run polish applied:
+- Post-Tetris live-run polish & Phase 6C Live Preview / nested directory hardening (15 December 2026):
   1. Explicit `exec` on `--tmpfs /workspace` (keeping `/tmp` `noexec`) so native `esbuild`/`rollup`/`vite` binaries run natively without wasm shims.
   2. Raised `MAX_KEYFRAMES` from `6` to `12` and attached Layer 2 keyframe PNGs inline as multimodal `{"type": "image", ...}` blocks on `run_candidate_check` for vision-capable models (`supports_vision=True`), stripping raw base64 from `axiom_sources` since PNG blobs live in `axiom_browser_screenshots`.
   3. Documented `page.clock.runFor(ms)` over `fastForward(ms)` for `requestAnimationFrame` loops in `CODING_PROMPT` and `skills/project-work/SKILL.md`.
+  4. Added `path` support and a real HTTP `GET` readiness probe to `preview_start` (catching container-side `127.0.0.1` binds vs. `0.0.0.0`), plus an editable origin-locked URL bar in `SandboxDrawer.tsx`.
+  5. Enabled safe, handle-verified nested parent directory creation in [`src/axiom/windows_files.py`](../src/axiom/windows_files.py) and [`src/axiom/workspace.py`](../src/axiom/workspace.py) so AXIOM creates new subfolders automatically while still rejecting symlinks, junctions, reparse points, and protected paths (`60 passed, 0 failed` across Windows/workspace/coding/API suites).
+  6. Live production acceptance confirmed on full Tier-3 Tetris build: 19 changed/new files isolated in `cand-a7216c741407`, Layer 1 `16/16` unit tests + `tsc` + single-file `dist/tetris.html` (`30,418 bytes`), Layer 2 `23/23` Playwright assertions + `7` keyframes, live playable `<iframe>` preview in the Sandbox Inspector, and verified SHA-256 host apply (`bdc90329…575342`).

@@ -1,5 +1,5 @@
 import {
-  Activity, FolderPlus, Menu, MessageSquare, MoreHorizontal, Plus, Trash2, X,
+  Activity, FolderPlus, Menu, MessageSquare, MoreHorizontal, Plus, Terminal, Trash2, X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, chatPath, errorMessage, projectPath, request, send } from "./api";
@@ -7,6 +7,7 @@ import type { Chat, FolderChoice, Project, Run, Workspace } from "./api";
 import { Composer } from "./Composer";
 import { Conversation, elapsed } from "./Conversation";
 import { FolderField } from "./FolderField";
+import { SandboxDrawer } from "./SandboxDrawer";
 import { useChatStream } from "./useChatStream";
 import { WorkspaceAccess } from "./WorkspaceAccess";
 
@@ -28,6 +29,7 @@ export function App() {
   const [listVersion, setListVersion] = useState(0);
   const [sidebar, setSidebar] = useState(wideLayout);
   const [activity, setActivity] = useState(false);
+  const [sandboxOpen, setSandboxOpen] = useState(false);
   const [creation, setCreation] = useState<"project" | "chat" | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [chatMenu, setChatMenu] = useState<string | null>(null);
@@ -106,6 +108,8 @@ export function App() {
   }, [forgetChat]);
   const session = useChatStream(chatId, onStreamDeleted);
   const snapshot = session?.snapshot ?? null;
+  const sandbox = session?.live?.sandbox ?? snapshot?.sandbox ?? null;
+  const showSandboxButton = Boolean(sandbox || workspace?.sandbox_enabled);
   const project = workspace?.projects.find((item) => item.id === projectId);
   const active = snapshot?.active_run_id ?? null;
   const currentRunId = active ?? snapshot?.resume_run_id;
@@ -397,13 +401,42 @@ export function App() {
               {session?.connected ? "Local / online" : "Connecting"}
             </span>
           )}
+          {chatId && showSandboxButton && (
+            <button
+              type="button"
+              className={`sandbox-toggle ${sandbox?.streaming ? "is-streaming" : sandbox?.active ? "is-live" : ""}`}
+              aria-label={sandboxOpen ? "Close sandbox inspector" : "Open sandbox inspector"}
+              aria-pressed={sandboxOpen}
+              title={
+                sandbox?.streaming
+                  ? `Sandbox live: ${sandbox.stage}`
+                  : "Live Sandbox Inspector"
+              }
+              onClick={() => {
+                setSandboxOpen((open) => {
+                  const next = !open;
+                  if (next) setActivity(false);
+                  return next;
+                });
+              }}
+            >
+              <Terminal size={14} />
+              <span>{sandbox?.streaming ? "Sandbox · Live" : "Sandbox"}</span>
+            </button>
+          )}
           <button
             type="button"
             className="icon-button"
             aria-label={activity ? "Close activity" : "Show activity"}
             aria-pressed={activity}
             title="Activity"
-            onClick={() => setActivity((open) => !open)}
+            onClick={() => {
+              setActivity((open) => {
+                const next = !open;
+                if (next) setSandboxOpen(false);
+                return next;
+              });
+            }}
           ><Activity size={17} /></button>
         </header>
         <div className="conversation-deck">
@@ -429,6 +462,7 @@ export function App() {
           )}
         </div>
       </main>
+      {sandboxOpen && <SandboxDrawer sandbox={sandbox} onClose={() => setSandboxOpen(false)} />}
       {activity && <ActivityPanel runs={snapshot?.runs ?? []} onClose={() => setActivity(false)} />}
       {error && (
         <div className="notice-banner" role="alert">

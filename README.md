@@ -2,21 +2,24 @@
 
 **A local-first AI workspace for developers that can reason across project chats, use connected tools, and show evidence of what it did.**
 
-AXIOM combines a React workspace and Python/FastAPI runtime with DeepAgents on LangGraph for reasoning and tool use. LiteLLM connects the runtime to its configured model provider (DeepSeek Flash/Pro in the checked-in configuration). SQLite stores projects, chats, searchable exact history through FTS5, and graph checkpoints. Docker Compose runs the portable application; optional MCP servers connect it to browser, Windows desktop, research, and productivity capabilities.
+AXIOM combines a React workspace and Python/FastAPI runtime with DeepAgents on LangGraph for reasoning and tool use. LiteLLM connects the runtime to its configured model provider (DeepSeek Flash/Pro in the checked-in configuration). SQLite stores projects, chats, searchable exact history through FTS5, graph checkpoints, and source-backed derived project memory via LangMem + `AsyncSqliteStore`. Docker Compose runs the portable application; optional MCP servers and narrow loopback host runners connect it to browser, Windows desktop, research, productivity, and isolated Docker code-execution capabilities.
 
 > AXIOM sends prompts and relevant tool data to the configured LLM provider. When enabled, external MCP providers also receive the requests needed for their service. “Local-first” describes deployment and data ownership; it does not mean no information ever leaves the machine.
 
 ## What AXIOM can do
 
-- **Continue project conversations.** Search exact project history, inspect source messages and outcomes, and resume checkpointed work after a restart.
-- **Work with project files.** Select a folder, set its access mode, make reviewable edits, and verify writes through readback.
-- **Use a real browser.** The Playwright MCP integration can navigate pages, inspect content, interact with forms, and attach screenshots. AXIOM also includes a scoped Wikipedia search workflow.
-- **Operate the Windows desktop.** Windows MCP tools can observe displays and windows, launch or arrange apps, inspect UI state, and perform controlled input. Workflows are coordinated because all chats share one foreground desktop.
-- **Research with connected information tools.** Search the web and news, read public pages, check weather, search arXiv/Elicit, inspect Scite citation tallies, and compare annual facts from SEC EDGAR filings.
-- **Connect Google tools when configured.** Gmail and Calendar operations are read-only; email and event drafts are prepared locally in AXIOM and are not sent or created remotely.
+- **Continue project conversations with grounded memory (Phases 1, 3 & 5).** Search exact project history via SQLite FTS5, inspect verbatim source messages and outcomes, resume checkpointed work after restarts, and carry accepted decisions, rejected options, constraints, and verified outcomes across chats in the same project through asynchronous LangMem + `AsyncSqliteStore` extraction with source-revision fences.
+- **Work safely with local & Windows project files (Phase 2).** Select any local or Windows folder via the native folder picker, set its access mode (`discussion`, `readonly`, `review`, `edit`), create nested subfolders safely, make reviewable edits, and verify every write/delete through SHA-256 readback.
+- **Build, test, and visually verify code in isolated Docker sandboxes (Phase 6).** Open a durable private candidate workbench (`/workspace/`) while `/project/` stays untouched, stream SHA-256-verified snapshots through a narrow loopback host runner (`axiom.sandbox_runner`, zero Docker socket in `axiom`) into hardened `--read-only` / `--network none` containers, run Layer 1 builds & unit tests (`pytest`, `ruff`, `tsc`, `vite build`), run on-demand Layer 2 deterministic Playwright GUI/canvas tests (`page.clock.runFor(ms)`) with keyframe capture, watch live backend progress/terminal/GUI frames/diffs/interactive `<iframe>` preview in the **Live Sandbox Inspector**, and apply verified changes only after host freshness checks and SHA-256 readback.
+- **Use a real browser (Phase 4A).** The Playwright MCP integration can navigate pages, inspect content, interact with forms, and attach screenshots. AXIOM also includes a scoped Wikipedia search workflow.
+- **Operate the Windows desktop (Phase 4B).** Windows MCP tools can observe displays and windows, launch or arrange apps, inspect UI state, and perform controlled input. Workflows are coordinated because all chats share one foreground desktop.
+- **Research with connected information tools (Phase 4C).** Search the web and news, read public pages, check weather, search arXiv/Elicit, inspect Scite citation tallies, and compare annual facts from SEC EDGAR filings.
+- **Connect Google tools when configured (Phase 4C).** Gmail and Calendar operations are read-only; email and event drafts are prepared locally in AXIOM and are not sent or created remotely.
 
 Example requests include:
 
+- “Open a candidate workspace, add Tier-3 features to my TypeScript game, run `npm test`, `tsc`, `vite build`, and a Playwright GUI test, start a live preview so I can play it, then apply the verified changes.”
+- “What decisions are still pending in this project? Check project knowledge and cite the exact sources.”
 - “Open Notepad, write a short poem about nature, then read it back to verify the text.”
 - “Search the web for the official Python `zoneinfo` documentation, open it, and cite the relevant passage.”
 - “Compare Apple's revenue for two fiscal years using SEC filings. Show the exact periods, currency, filing links, and calculation.”
@@ -37,99 +40,123 @@ The highlighted **Windows task** checkbox authorizes the requested interactive W
 
 ### Prerequisites
 
-- Windows 10/11
+- Windows 10/11 (PowerShell 5.1)
 - Git
 - Docker Desktop using Linux containers and Docker Compose
-- `uv` for the Windows MCP host tools
-- An LLM provider API key for live chat (offline tests and basic diagnostics do not require one)
+- `uv` (Python 3.12 toolchain for host connectors, sandbox runner, and tests)
+- Node.js 20+ (only if rebuilding the React UI in `ui/`)
+- An LLM provider API key (`DEEPSEEK_API_KEY`) for live chat (offline tests and diagnostics do not require one)
 
-### 1. Clone and configure
+### 1. Clone, install host environment, and configure `.env`
 
 ```powershell
 git clone https://github.com/abhishekpoddar29/AXIOM.git
 cd AXIOM
+uv sync --locked --extra memory
 Copy-Item .env.example .env
 ```
 
-Edit the private `.env` file and set `DEEPSEEK_API_KEY` for the configured DeepSeek models. Never commit `.env`, OAuth grants, Windows MCP tokens, or provider keys. `.env.example` contains blank placeholders only.
+Edit `.env` and set `DEEPSEEK_API_KEY` (plus optional Phase 4C keys if used). Generate unique 64-character local tokens for the Windows folder connector (`AXIOM_WINDOWS_TOKEN`) and the Phase 6 sandbox runner (`AXIOM_SANDBOX_TOKEN`):
 
-Build and start the core application:
+```powershell
+$winToken = .venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"
+"AXIOM_WINDOWS_TOKEN=$winToken" | Add-Content -Path .env -Encoding utf8
 
+$sbToken = .venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"
+"AXIOM_SANDBOX_TOKEN=$sbToken" | Add-Content -Path .env -Encoding utf8
+```
+
+*(Never commit `.env`, OAuth grants, connector tokens, or provider keys. `AXIOM_WINDOWS_MCP_TOKEN` is generated automatically in `.env` the first time you run `deploy/windows-mcp/start.py`.)*
+
+### 2. Build the Phase 6 local Docker check images (one-time)
+
+Phase 6 check containers enforce `--pull never` and `--network none` by default, so build both local images once:
+
+```powershell
+docker build -f docker/Dockerfile.check-python -t axiom-check-python .
+docker build -f docker/Dockerfile.check-web -t axiom-check-web .
+```
+
+### 3. Start host sidecar services (keep these PowerShell terminals open)
+
+Open up to three host terminals at the repository root for the integrations you want active:
+
+**Terminal 1 — Windows MCP host (port `8000`, enables Windows desktop tools & **Windows task** button):**
+```powershell
+uv run --locked python deploy/windows-mcp/start.py
+```
+
+**Terminal 2 — Windows folder connector (port `8788`, native Windows folder picker & project file access):**
+```powershell
+uv run --no-sync python -m axiom.windows_connector --host 127.0.0.1 --port 8788
+```
+
+**Terminal 3 — Phase 6 host sandbox runner (port `8789`, isolated Docker checks, Playwright GUI & Live Preview):**
+```powershell
+uv run --no-sync python -m axiom.sandbox_runner --host 127.0.0.1 --port 8789
+```
+
+### 4. Start AXIOM with Docker Compose
+
+**Core only (chat + exact history + Phase 5 memory + Phase 6 sandbox if Terminal 3 is running):**
 ```powershell
 docker compose config --quiet
 docker compose up -d --build --wait axiom
 ```
 
-Open [http://127.0.0.1:7860](http://127.0.0.1:7860). The default Compose setup publishes AXIOM on the local machine only. Browser, Wikipedia, Windows, Google, and project folder integrations are opt-in.
-
-### 2. Start Windows MCP services
-
-Windows MCP runs on the signed-in Windows session, outside the Linux application container. Open two additional PowerShell terminals at the repository root and leave both running.
-
-Terminal 1 starts the Windows MCP host:
-
+**Full stack (Core + Browser MCP + Wikipedia + Windows MCP + Google):**
 ```powershell
-uv run --locked python deploy/windows-mcp/start.py
+$env:AXIOM_GOOGLE_AUTH_DIR = "$env:LOCALAPPDATA\AXIOM\google"
+docker compose -f compose.yaml -f compose.browser.yaml -f compose.wikipedia.yaml -f compose.windows.yaml -f compose.google.yaml up -d --build --wait axiom browser preview wikipedia-browser wikipedia-egress
 ```
 
-Terminal 2 starts AXIOM’s Windows workspace connector:
+Open **[http://127.0.0.1:7860](http://127.0.0.1:7860)**. The default Compose setup publishes AXIOM on host loopback only. For the full day-to-day commands, individual overlays, logs, cleanup, and troubleshooting, see [Axiom_run_guide.md](Axiom_run_guide.md).
+
+### Optional individual integrations
+
+Combine only the Compose files you need:
 
 ```powershell
-uv run python -m axiom.windows_connector
-```
-
-These services use separate tokens generated/configured in the private `.env` file. Do not publish those values.
-
-### 3. Enable Windows MCP in Docker
-
-Rebuild/recreate AXIOM with the Windows MCP overlay:
-
-```powershell
+# Core + Windows MCP (requires Terminal 1 & Terminal 2)
 docker compose -f compose.yaml -f compose.windows.yaml up -d --build --no-deps --wait axiom
-```
 
-Refresh the AXIOM page. Select **Windows task** in the composer only when authorizing an interactive desktop workflow that should run without intermediate HIL cards for supported actions. The checkbox is shown in the screenshot above. Without this option, applicable Windows effects use review cards. Both paths keep target checks; PowerShell and host-level operations still go through their own review policy.
-
-### Optional integrations
-
-Add the corresponding Compose files when starting AXIOM:
-
-```powershell
 # Managed Playwright browser and disposable preview
 docker compose -f compose.yaml -f compose.browser.yaml up -d --build --wait axiom browser preview
 
 # Wikipedia search workflow
 docker compose -f compose.yaml -f compose.wikipedia.yaml up -d --build --wait axiom wikipedia-browser wikipedia-egress
 
-# Google OAuth grant mounted read-only (complete OAuth setup first)
+# Google OAuth grant mounted read-only (run `uv run --no-sync python -m axiom.google_auth login ...` first)
+$env:AXIOM_GOOGLE_AUTH_DIR = "$env:LOCALAPPDATA\AXIOM\google"
 docker compose -f compose.yaml -f compose.google.yaml up -d --build --wait axiom
 ```
 
-Web search/news, public-page reading, weather, research sources, and Google OAuth are documented in [Phase 4 setup](docs/Phase-4_initial_discussion.md#phase-4c-implementation-and-acceptance). Configure only providers you intend to use. For project folder mounts, add a host-specific Compose override and matching project entries in `config.toml`; do not publish personal folder paths.
+Web search/news, public-page reading, weather, research sources, and Google OAuth are documented in [Phase 4 setup](docs/Phase-4_initial_discussion.md#phase-4c-implementation-and-acceptance). Phase 5 memory and Phase 6 sandbox details live in [docs/phase-5-implementation.md](docs/phase-5-implementation.md) and [docs/phase-6-implementation.md](docs/phase-6-implementation.md).
 
 ## Development and checks
 
 ```powershell
-uv sync --locked
+uv sync --locked --extra memory
 npm.cmd --prefix ui ci
 npm.cmd --prefix ui run build
-uv run --locked pytest -q
-uv run --locked ruff check src tests
+.venv\Scripts\ruff.exe check src tests
+uv run --no-sync pytest -q --ignore=tests/test_browser_desktop.py
+$env:AXIOM_DOCKER_TESTS="1"; uv run --no-sync pytest -v tests/test_sandbox.py -k test_live_docker
 docker compose --profile test run --build --rm axiom-test
 ```
 
-These automated checks do not replace live acceptance of provider-backed or Windows workflows. See [the documentation](docs/Phase-4_initial_discussion.md) for setup, boundaries, and manual acceptance prompts.
+These automated checks do not replace live acceptance of provider-backed or Windows workflows. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), and [Phase 6 implementation](docs/phase-6-implementation.md) for setup, boundaries, and acceptance evidence.
 
 ## Security and data
 
 - Provider keys and connector tokens belong in a private, ignored `.env` file or the documented local credential store.
 - `.env.example` is a template and must contain no live credentials.
-- SQLite and managed artifacts are stored in the retained `axiom_data` Docker volume.
-- The application binds its published port to host loopback by default.
-- Project folders are mounted only when explicitly configured.
+- SQLite (`axiom.sqlite3`), candidate snapshots, and managed artifacts live in the retained `axiom_data` Docker volume (never tracked in git).
+- The application binds its published port to host loopback (`127.0.0.1:7860`) by default; the `axiom` container never mounts `/var/run/docker.sock`.
+- Project folders are mounted only when explicitly configured or granted via the Windows picker, with symlink/reparse-point/hardlink checks on every read, write, and nested folder creation.
 - External model and MCP providers process the data required by the selected request. Review their policies and do not send data you are not authorized to share.
 - Windows task mode authorizes a bounded user-requested workflow; supervise it and do not treat it as unrestricted or risk-free automation.
 
 ## Project status
 
-AXIOM is actively developed. The repository includes local chat, project files and approvals, exact searchable history, browser and Windows MCP integrations, and optional research and productivity tools. Derived long-term memory and generated-code execution remain later development work. Provider OAuth or desktop capability code does not by itself mean the corresponding account/host is configured or live-tested on every machine.
+**Phases 0–6 are complete and verified (15 December 2026).** AXIOM ships local durable chat, scoped project files with safe nested directory creation and HITL approvals, exact FTS5 history, Phase 4 MCP/browser/Windows/web/Google integrations, Phase 5 source-backed LangMem derived memory, and Phase 6 isolated Docker candidate coding with 3-layer verification and the **Live Sandbox Inspector** UI (live pipeline, streaming terminal, GUI keyframe filmstrip, file diff, and HTTP-verified loopback preview). **Phase 7** (daily-use qualification and optional adapters such as voice, tray launcher, or schedules) is next.

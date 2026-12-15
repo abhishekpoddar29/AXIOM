@@ -20,6 +20,7 @@ import json
 import os
 import re
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 
 from axiom.snapshot import SnapshotError, SnapshotManifest, read_tar_files, verify_exact_tar
 
@@ -130,6 +132,7 @@ class DockerCLI:
         timeout: float = 30.0,
         output_limit: int = 4 * 1024 * 1024,
         check: bool = True,
+        on_chunk: Callable[[str, bytes], Awaitable[None]] | None = None,
     ) -> ProcessResult:
         environment = {
             key: value for key, value in os.environ.items() if key.upper() in _SAFE_ENV_KEYS
@@ -162,15 +165,21 @@ class DockerCLI:
             nonlocal seen
             if stream is None:
                 return
-            while block := await stream.read(16_384):
+            stream_name = "stdout" if idx == 0 else "stderr"
+            while block := await stream.read(4096 if on_chunk is not None else 16_384):
+                emit_slice = b""
                 async with lock:
                     remaining = max(0, output_limit - seen)
                     if remaining:
-                        chunks[idx].extend(block[:remaining])
+                        emit_slice = block[:remaining]
+                        chunks[idx].extend(emit_slice)
                     seen += len(block)
                     if seen > output_limit:
                         exceeded.set()
                         return
+                if on_chunk is not None and emit_slice:
+                    with suppress(Exception):
+                        await on_chunk(stream_name, emit_slice)
 
         async def feed() -> None:
             if process.stdin is None or input_data is None:
@@ -439,7 +448,16 @@ class SandboxRunner:
             "network_mode": network_mode,
         }
 
-    async def sync_and_exec(self, body: dict[str, Any]) -> dict[str, Any]:
+    async def sync_and_exec(
+        self,
+        body: dict[str, Any],
+        *,
+        emit: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        async def _send(event: dict[str, Any]) -> None:
+            if emit is not None:
+                await emit(event)
+
         container_id = self._validate_container_id(str(body.get("container_id", "")))
         candidate_id = self._validate_candidate_id(str(body.get("candidate_id", "")))
         command = body.get("command")
@@ -463,6 +481,7 @@ class SandboxRunner:
         collect_keyframes = bool(body.get("collect_keyframes", False))
 
         await self._verify_owned(container_id, candidate_id)
+        await _send({"type": "stage", "stage": "clearing", "container_id": container_id})
 
         # 1. Clear previous tracked files in /workspace (optionally preserving dependency caches)
         #    and prepare clean keyframes directory if requested.
@@ -481,6 +500,14 @@ class SandboxRunner:
         )
 
         # 2. Stream snapshot tar into /workspace.
+        await _send(
+            {
+                "type": "stage",
+                "stage": "tar_streaming",
+                "archive_bytes": len(tar_bytes),
+                "file_count": len(expected_manifest.files),
+            }
+        )
         await self._cli.run(
             "container", "exec", "-i", "--workdir", "/workspace", container_id,
             "tar", "-xf", "-", "-C", "/workspace",
@@ -489,6 +516,13 @@ class SandboxRunner:
         )
 
         # 3. Export back and verify SHA-256 manifest before running the command.
+        await _send(
+            {
+                "type": "stage",
+                "stage": "verifying_digest",
+                "expected_digest": expected_manifest.digest,
+            }
+        )
         pre_export = await self._cli.run(
             "container", "exec", "--workdir", "/workspace", container_id,
             "tar", *_TAR_EXPORT_EXCLUDES, "-cf", "-", ".",
@@ -499,19 +533,98 @@ class SandboxRunner:
             verify_exact_tar(pre_export.stdout, expected_manifest)
         except SnapshotError as exc:
             raise RunnerError(str(exc), status_code=409) from exc
-
-        # 4. Execute the check command inside the hardened container.
-        started = time.monotonic()
-        exec_res = await self._cli.run(
-            "container", "exec", "--workdir", "/workspace", container_id,
-            "/bin/sh", "-lc", command,
-            timeout=timeout,
-            output_limit=256 * 1024,
-            check=False,
+        await _send(
+            {
+                "type": "stage",
+                "stage": "digest_verified",
+                "verified_digest": expected_manifest.digest,
+            }
         )
+
+        # 4. Execute the check command inside the hardened container (streaming logs & live frames).
+        await _send({"type": "stage", "stage": "executing", "command": command})
+        started = time.monotonic()
+
+        async def _on_chunk(stream_name: str, data: bytes) -> None:
+            text = _clean_text(data, 16_000)
+            if text:
+                await _send({"type": "log", "stream": stream_name, "text": text})
+
+        stop_poll = asyncio.Event()
+        seen_frames: dict[str, str] = {}
+
+        async def _poll_keyframes() -> None:
+            while not stop_poll.is_set() and len(seen_frames) < MAX_KEYFRAMES:
+                try:
+                    await asyncio.wait_for(stop_poll.wait(), timeout=0.45)
+                    break
+                except TimeoutError:
+                    pass
+                ls_res = await self._cli.run(
+                    "container", "exec", container_id, "/bin/sh", "-c",
+                    f"ls -1 {KEYFRAMES_DIR} 2>/dev/null || true",
+                    timeout=5.0,
+                    check=False,
+                )
+                if ls_res.returncode != 0 or not ls_res.stdout:
+                    continue
+                for raw_name in sorted(ls_res.stdout.decode("utf-8", "replace").splitlines()):
+                    name = Path(raw_name.strip()).name
+                    if (
+                        not name
+                        or not name.lower().endswith(".png")
+                        or name in seen_frames
+                        or len(seen_frames) >= MAX_KEYFRAMES
+                    ):
+                        continue
+                    cat_res = await self._cli.run(
+                        "container", "exec", container_id, "cat", f"{KEYFRAMES_DIR}/{name}",
+                        timeout=5.0,
+                        output_limit=MAX_KEYFRAME_BYTES + 1,
+                        check=False,
+                    )
+                    data = cat_res.stdout
+                    if (
+                        cat_res.returncode == 0
+                        and not cat_res.truncated
+                        and 8 < len(data) <= MAX_KEYFRAME_BYTES
+                        and data.startswith(b"\x89PNG\r\n\x1a\n")
+                        and b"IEND" in data[-16:]
+                    ):
+                        sha = hashlib.sha256(data).hexdigest()
+                        seen_frames[name] = sha
+                        await _send(
+                            {
+                                "type": "frame",
+                                "name": name,
+                                "sha256": sha,
+                                "data_b64": base64.b64encode(data).decode("ascii"),
+                            }
+                        )
+
+        poll_task = (
+            asyncio.create_task(_poll_keyframes())
+            if (emit is not None and collect_keyframes)
+            else None
+        )
+        try:
+            exec_res = await self._cli.run(
+                "container", "exec", "--workdir", "/workspace", container_id,
+                "/bin/sh", "-lc", command,
+                timeout=timeout,
+                output_limit=256 * 1024,
+                check=False,
+                on_chunk=_on_chunk if emit is not None else None,
+            )
+        finally:
+            stop_poll.set()
+            if poll_task is not None:
+                with suppress(Exception):
+                    await poll_task
         duration_ms = int((time.monotonic() - started) * 1000)
 
         # 5. Export post-command tracked source so caller can reconcile mutations.
+        await _send({"type": "stage", "stage": "reconciling", "exit_code": exec_res.returncode})
         post_export = await self._cli.run(
             "container", "exec", "--workdir", "/workspace", container_id,
             "tar", *_TAR_EXPORT_EXCLUDES, "-cf", "-", ".",
@@ -548,13 +661,15 @@ class SandboxRunner:
                             continue
                         if len(keyframes) >= MAX_KEYFRAMES:
                             break
-                        keyframes.append(
-                            {
-                                "name": Path(rel).name,
-                                "sha256": hashlib.sha256(data).hexdigest(),
-                                "data_b64": base64.b64encode(data).decode("ascii"),
-                            }
-                        )
+                        name = Path(rel).name
+                        sha = hashlib.sha256(data).hexdigest()
+                        b64 = base64.b64encode(data).decode("ascii")
+                        keyframes.append({"name": name, "sha256": sha, "data_b64": b64})
+                        if name not in seen_frames:
+                            seen_frames[name] = sha
+                            await _send(
+                                {"type": "frame", "name": name, "sha256": sha, "data_b64": b64}
+                            )
 
         return {
             "container_id": container_id,
@@ -577,10 +692,14 @@ class SandboxRunner:
         candidate_id = self._validate_candidate_id(str(body.get("candidate_id", "")))
         command = body.get("command")
         port = body.get("port")
+        raw_path = body.get("path", "/")
         if not isinstance(command, str) or not command.strip():
             raise RunnerError("Preview command must be a non-empty string.", status_code=422)
         if not isinstance(port, int) or not (1024 <= port <= 65535):
             raise RunnerError("Preview port must be between 1024 and 65535.", status_code=422)
+        if not isinstance(raw_path, str) or any(ch.isspace() or ord(ch) < 32 for ch in raw_path):
+            raise RunnerError("Preview path must be a valid URL path without whitespace.", status_code=422)
+        preview_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
 
         await self._verify_owned(container_id, candidate_id)
         port_res = await self._cli.run("container", "port", container_id, f"{port}/tcp", timeout=10.0)
@@ -607,31 +726,51 @@ class SandboxRunner:
             timeout=10.0,
         )
 
-        # Briefly wait until loopback port accepts TCP connections.
-        ready_timeout = float(body.get("ready_timeout_seconds", 8.0))
-        deadline = time.monotonic() + min(max(ready_timeout, 0.5), 30.0)
+        # Real HTTP readiness probe: Docker Desktop accepts TCP on published ports even when
+        # the container server bound 127.0.0.1 instead of 0.0.0.0, then immediately closes.
+        ready_timeout = float(body.get("ready_timeout_seconds", 15.0))
+        deadline = time.monotonic() + min(max(ready_timeout, 0.5), 45.0)
         reachable = False
+        probe_req = (
+            f"GET {preview_path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{host_port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
         while time.monotonic() < deadline:
             try:
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection("127.0.0.1", host_port), timeout=0.5
+                    asyncio.open_connection("127.0.0.1", host_port), timeout=0.8
                 )
-                writer.close()
-                with suppress(Exception):
-                    await writer.wait_closed()
-                del reader
-                reachable = True
-                break
-            except OSError:
-                await asyncio.sleep(0.25)
+                try:
+                    writer.write(probe_req)
+                    await writer.drain()
+                    head = await asyncio.wait_for(reader.read(64), timeout=1.0)
+                finally:
+                    writer.close()
+                    with suppress(Exception):
+                        await writer.wait_closed()
+                if head.startswith(b"HTTP/1."):
+                    reachable = True
+                    break
+            except (OSError, TimeoutError):
+                pass
+            await asyncio.sleep(0.3)
 
-        return {
+        suffix = "" if preview_path == "/" else preview_path
+        payload: dict[str, Any] = {
             "container_id": container_id,
             "host_port": host_port,
+            "path": preview_path,
             "reachable": reachable,
-            "host_url": f"http://127.0.0.1:{host_port}",
-            "container_url": f"http://host.docker.internal:{host_port}",
+            "host_url": f"http://127.0.0.1:{host_port}{suffix}",
+            "container_url": f"http://host.docker.internal:{host_port}{suffix}",
         }
+        if not reachable:
+            payload["hint"] = (
+                "Preview server did not return an HTTP response. Ensure it binds to 0.0.0.0 "
+                "inside the container (e.g. --host 0.0.0.0) and serves the requested path."
+            )
+        return payload
 
     async def preview_stop(self, body: dict[str, Any]) -> dict[str, Any]:
         container_id = self._validate_container_id(str(body.get("container_id", "")))
@@ -698,6 +837,53 @@ def create_app(runner: SandboxRunner, token: str) -> FastAPI:
     """Create the loopback FastAPI app for the narrow AXIOM sandbox runner."""
     expected = _bearer(token)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.post("/v1/sync_and_exec_stream")
+    async def stream_exec(request: Request) -> StreamingResponse:
+        _check_request(request, expected)
+        body = await _read_json(request)
+
+        async def generate() -> AsyncIterator[bytes]:
+            queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+            async def emit(event: dict[str, Any]) -> None:
+                await queue.put(event)
+
+            async def worker() -> None:
+                try:
+                    data = await runner.sync_and_exec(body, emit=emit)
+                    await queue.put({"type": "result", "data": data})
+                except RunnerError as exc:
+                    await queue.put(
+                        {"type": "error", "detail": str(exc), "status_code": exc.status_code}
+                    )
+                except Exception as exc:
+                    await queue.put(
+                        {"type": "error", "detail": f"Sandbox stream error: {type(exc).__name__}", "status_code": 503}
+                    )
+                finally:
+                    await queue.put(None)
+
+            task = asyncio.create_task(worker())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield (json.dumps(item, ensure_ascii=True, separators=(",", ":")) + "\n").encode(
+                        "ascii"
+                    )
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+        return StreamingResponse(
+            generate(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/v1/{action}")
     async def dispatch(request: Request, action: str) -> Response:

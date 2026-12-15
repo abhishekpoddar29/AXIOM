@@ -51,6 +51,12 @@ from axiom._checkpoint_compat import (
     PHASE5_V1_RUNTIME_SHA256,
     PHASE5_V2_RUNTIME_SHA256,
     PHASE5_WORKSPACE_SHA256,
+    PHASE6_V1_RUNTIME_SHA256,
+    PHASE6_V1_SANDBOX_SHA256,
+    PHASE6_V2_RUNTIME_SHA256,
+    PHASE6_V2_SANDBOX_SHA256,
+    PHASE6_V2_WORKSPACE_SHA256,
+    PHASE6_V3_RUNTIME_SHA256,
     PROJECT_RUNTIME_SHA256,
     REACT_RUNTIME_SHA256,
     WIKIPEDIA_BROWSER_SHA256,
@@ -105,6 +111,7 @@ from axiom.models import MissingCredentialError, build_model
 from axiom.personality import personality_prompt
 from axiom.records import Project, ProjectDeletion, Run, readable_text
 from axiom.sandbox import SandboxClient, SandboxError, SandboxUnavailableError
+from axiom.snapshot import SnapshotManifest, build_manifest, diff_manifests
 from axiom.storage import (
     SCHEMA_VERSION,
     TERMINAL_STATUSES,
@@ -248,6 +255,8 @@ class Runtime:
         self._mcp_selection = capture_servers(settings.mcp_servers)
         self._browser_sessions: dict[str, BrowserSession] = {}
         self._candidate_containers: dict[str, tuple[str, str, str, int | None]] = {}
+        self._sandbox_sessions: dict[str, dict[str, Any]] = {}
+        self._sandbox_frames: dict[str, dict[str, bytes]] = {}
         self._desktop_lock = asyncio.Lock()
         self._desktop_session = uuid4().hex
         self._model_factory = model_factory
@@ -450,6 +459,62 @@ class Runtime:
                 "prompt": windows_task_base["prompt"] + KNOWLEDGE_PROMPT,
                 "runtime_source": PHASE5_V2_RUNTIME_SHA256,
                 "memory_source": PHASE5_MEMORY_SHA256,
+            }
+        )
+        self._phase6_v1_execution_id = _digest(
+            {
+                **windows_task_base,
+                "application_schema": SCHEMA_VERSION,
+                "workspace_source": PHASE6_V2_WORKSPACE_SHA256,
+                "topology": "phase6-candidate-coding-v1",
+                "prompt": windows_task_base["prompt"] + KNOWLEDGE_PROMPT + CODING_PROMPT,
+                "runtime_source": PHASE6_V1_RUNTIME_SHA256,
+                "memory_source": hashlib.sha256(
+                    b"".join(
+                        Path(__file__).with_name(name).read_bytes()
+                        for name in ("memory.py", "memory_worker.py")
+                    )
+                ).hexdigest(),
+                "sandbox_source": PHASE6_V1_SANDBOX_SHA256,
+            }
+        )
+        self._phase6_v2_execution_id = _digest(
+            {
+                **windows_task_base,
+                "application_schema": SCHEMA_VERSION,
+                "workspace_source": PHASE6_V2_WORKSPACE_SHA256,
+                "topology": "phase6-candidate-coding-v1",
+                "prompt": windows_task_base["prompt"] + KNOWLEDGE_PROMPT + CODING_PROMPT,
+                "runtime_source": PHASE6_V2_RUNTIME_SHA256,
+                "memory_source": hashlib.sha256(
+                    b"".join(
+                        Path(__file__).with_name(name).read_bytes()
+                        for name in ("memory.py", "memory_worker.py")
+                    )
+                ).hexdigest(),
+                "sandbox_source": PHASE6_V2_SANDBOX_SHA256,
+            }
+        )
+        self._phase6_v3_execution_id = _digest(
+            {
+                **windows_task_base,
+                "application_schema": SCHEMA_VERSION,
+                "workspace_source": PHASE6_V2_WORKSPACE_SHA256,
+                "topology": "phase6-candidate-coding-v1",
+                "prompt": windows_task_base["prompt"] + KNOWLEDGE_PROMPT + CODING_PROMPT,
+                "runtime_source": PHASE6_V3_RUNTIME_SHA256,
+                "memory_source": hashlib.sha256(
+                    b"".join(
+                        Path(__file__).with_name(name).read_bytes()
+                        for name in ("memory.py", "memory_worker.py")
+                    )
+                ).hexdigest(),
+                "sandbox_source": hashlib.sha256(
+                    b"".join(
+                        Path(__file__).with_name(name).read_bytes()
+                        for name in ("snapshot.py", "sandbox.py")
+                    )
+                ).hexdigest(),
             }
         )
         self.execution_id = _digest(
@@ -655,6 +720,9 @@ class Runtime:
                 self._windows_task_execution_id,
                 self._phase5_v1_execution_id,
                 self._phase5_v2_execution_id,
+                self._phase6_v1_execution_id,
+                self._phase6_v2_execution_id,
+                self._phase6_v3_execution_id,
             ):
                 continue
             if captured != current[key]:
@@ -668,6 +736,9 @@ class Runtime:
     def _uses_browser_actions(self, run: Run) -> bool:
         return run.selection.get("execution_id") in {
             self.execution_id,
+            self._phase6_v3_execution_id,
+            self._phase6_v2_execution_id,
+            self._phase6_v1_execution_id,
             self._phase5_v2_execution_id,
             self._phase5_v1_execution_id,
             self._windows_task_execution_id,
@@ -683,6 +754,8 @@ class Runtime:
         return (
             run.selection.get("execution_id") in {
                 self.execution_id,
+                self._phase6_v2_execution_id,
+                self._phase6_v1_execution_id,
                 self._phase5_v2_execution_id,
                 self._phase5_v1_execution_id,
                 self._windows_task_execution_id,
@@ -698,12 +771,242 @@ class Runtime:
             run.selection.get("execution_id")
             in {
                 self.execution_id,
+                self._phase6_v2_execution_id,
+                self._phase6_v1_execution_id,
                 self._phase5_v2_execution_id,
                 self._phase5_v1_execution_id,
                 self._windows_task_execution_id,
             }
             and run.selection.get("windows_task") is True
         )
+
+    _STAGE_LABELS = {
+        "open": "Candidate workspace opened",
+        "packing": "Packing workspace & SHA-256",
+        "packed": "Snapshot packed",
+        "creating_container": "Starting hardened container",
+        "clearing": "Preparing /workspace",
+        "tar_streaming": "Streaming SHA-256 tar archive",
+        "verifying_digest": "Verifying container digest",
+        "digest_verified": "SHA-256 digest verified",
+        "executing": "Executing command in Docker",
+        "reconciling": "Reconciling source mutations",
+        "passed": "Check passed",
+        "failed": "Check failed",
+        "preview": "Loopback preview active",
+        "applying": "Applying verified changes",
+        "applied": "Changes applied & read back",
+        "discarded": "Candidate discarded",
+    }
+
+    def _sandbox_state(self, chat_id: str) -> dict[str, Any]:
+        state = self._sandbox_sessions.get(chat_id)
+        if state is None:
+            state = {
+                "candidate_id": None,
+                "status": "idle",
+                "active": False,
+                "streaming": False,
+                "stage": "idle",
+                "stages": [],
+                "image": None,
+                "layer": None,
+                "network_mode": None,
+                "command": None,
+                "candidate_digest": None,
+                "verified_digest": None,
+                "file_count": 0,
+                "archive_bytes": 0,
+                "exit_code": None,
+                "duration_ms": None,
+                "logs": "",
+                "frames": [],
+                "diff": {"created": [], "updated": [], "deleted": []},
+                "preview": None,
+                "checks": [],
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+            self._sandbox_sessions[chat_id] = state
+        return state
+
+    def _sandbox_stage(
+        self,
+        chat_id: str,
+        stage: str,
+        *,
+        status: str | None = None,
+        active: bool | None = None,
+        streaming: bool | None = None,
+        detail: str = "",
+        reset_stages: bool = False,
+        **fields: Any,
+    ) -> None:
+        state = self._sandbox_state(chat_id)
+        now = datetime.now(UTC).isoformat()
+        if reset_stages:
+            state["stages"] = []
+        for entry in state["stages"]:
+            if entry["status"] == "running":
+                entry["status"] = "done"
+        entry_status = (
+            "failed"
+            if stage == "failed"
+            else "done"
+            if stage in {"open", "packed", "digest_verified", "passed", "applied", "discarded", "preview"}
+            else "running"
+        )
+        state["stages"].append(
+            {
+                "stage": stage,
+                "label": self._STAGE_LABELS.get(stage, stage),
+                "status": entry_status,
+                "detail": detail,
+                "at": now,
+            }
+        )
+        state["stages"] = state["stages"][-16:]
+        state["stage"] = stage
+        if status is not None:
+            state["status"] = status
+        if active is not None:
+            state["active"] = active
+        if streaming is not None:
+            state["streaming"] = streaming
+        state.update(fields)
+        state["updated_at"] = now
+        self._notify(chat_id, "live")
+
+    def _sandbox_append_log(self, chat_id: str, text: str) -> None:
+        state = self._sandbox_state(chat_id)
+        combined = (state.get("logs") or "") + text
+        if len(combined) > 24_000:
+            combined = combined[-24_000:]
+        state["logs"] = combined
+        state["updated_at"] = datetime.now(UTC).isoformat()
+        self._notify(chat_id, "live")
+
+    def _sandbox_add_frame(
+        self,
+        chat_id: str,
+        name: str,
+        sha256: str,
+        data: bytes | None = None,
+        *,
+        durable_url: str | None = None,
+    ) -> None:
+        state = self._sandbox_state(chat_id)
+        frame_id = f"{sha256[:12]}-{name}"
+        if data is not None:
+            bucket = self._sandbox_frames.setdefault(chat_id, {})
+            bucket[frame_id] = data
+            while len(bucket) > 24:
+                bucket.pop(next(iter(bucket)))
+        url = durable_url or f"/api/v1/chats/{chat_id}/sandbox/frames/{frame_id}"
+        for existing in state["frames"]:
+            if existing["name"] == name and existing["sha256"] == sha256:
+                existing["url"] = url
+                state["updated_at"] = datetime.now(UTC).isoformat()
+                self._notify(chat_id, "live")
+                return
+        state["frames"].append({"id": frame_id, "name": name, "sha256": sha256, "url": url})
+        state["frames"] = state["frames"][-24:]
+        state["updated_at"] = datetime.now(UTC).isoformat()
+        self._notify(chat_id, "live")
+
+    def read_sandbox_frame(self, chat_id: str, frame_id: str) -> bytes | None:
+        return self._sandbox_frames.get(chat_id, {}).get(frame_id)
+
+    def sandbox_live(self, chat_id: str) -> dict[str, Any] | None:
+        state = self._sandbox_sessions.get(chat_id)
+        return copy.deepcopy(state) if state is not None else None
+
+    async def _compute_candidate_diff(self, cand) -> dict[str, list[str]]:
+        cand_dir = self.workspace.candidate_dir(cand.id)
+        if not cand_dir.is_dir():
+            return {"created": [], "updated": [], "deleted": []}
+        try:
+            base = SnapshotManifest.from_dict(cand.base_manifest)
+            current = await asyncio.to_thread(build_manifest, cand_dir)
+            return diff_manifests(base, current).to_dict()
+        except Exception:
+            return {"created": [], "updated": [], "deleted": []}
+
+    async def sandbox_snapshot(self, chat_id: str) -> dict[str, Any] | None:
+        chat = await self.store.get_chat(chat_id)
+        if chat is None:
+            return None
+        live = self._sandbox_sessions.get(chat_id)
+        if live is not None:
+            result = copy.deepcopy(live)
+            if result.get("candidate_id") and result.get("status") in {"open", "running", "passed", "failed", "applying"}:
+                cand = await self.store.get_candidate(result["candidate_id"])
+                if cand is not None:
+                    result["diff"] = await self._compute_candidate_diff(cand)
+            return result
+        if not chat.project_id:
+            return None
+        cands = [
+            c for c in await self.store.list_candidates(chat.project_id) if c.thread_id == chat.thread_id
+        ]
+        if not cands:
+            return None
+        cand = cands[0]
+        checks = await self.store.list_candidate_checks(cand.id)
+        latest = checks[0] if checks else None
+        frames: list[dict[str, Any]] = []
+        for check in reversed(checks):
+            for kf in check.keyframes:
+                sid = kf.get("screenshot_id")
+                if sid:
+                    frames.append(
+                        {
+                            "id": sid,
+                            "name": kf.get("name", "frame.png"),
+                            "sha256": kf.get("sha256", ""),
+                            "url": f"/api/v1/chats/{chat_id}/runs/{check.run_id}/screenshots/{sid}",
+                        }
+                    )
+        status = cand.status
+        if status == "open" and latest is not None:
+            status = "passed" if latest.passed else "failed"
+        return {
+            "candidate_id": cand.id,
+            "status": status,
+            "active": cand.status in {"open", "applying"},
+            "streaming": False,
+            "stage": status,
+            "stages": [],
+            "image": latest.image if latest else None,
+            "layer": latest.layer if latest else None,
+            "network_mode": latest.network_mode if latest else None,
+            "command": latest.command if latest else None,
+            "candidate_digest": cand.candidate_digest,
+            "verified_digest": latest.settled_digest if latest and latest.passed else None,
+            "file_count": len((cand.base_manifest or {}).get("files", {})),
+            "archive_bytes": 0,
+            "exit_code": latest.exit_code if latest else None,
+            "duration_ms": latest.duration_ms if latest else None,
+            "logs": latest.output_excerpt if latest else "",
+            "frames": frames[-24:],
+            "diff": await self._compute_candidate_diff(cand),
+            "preview": None,
+            "checks": [
+                {
+                    "id": c.id,
+                    "layer": c.layer,
+                    "command": c.command,
+                    "passed": c.passed,
+                    "exit_code": c.exit_code,
+                    "duration_ms": c.duration_ms,
+                    "settled_digest": c.settled_digest,
+                    "network_mode": c.network_mode,
+                    "image": c.image,
+                    "keyframe_count": len(c.keyframes),
+                }
+                for c in checks[:12]
+            ],
+            "updated_at": cand.updated_at,
+        }
 
     def _candidate_tools(self, run: Run) -> list:
         """Five narrow Phase 6 candidate coding & 3-layer verification tools."""
@@ -716,11 +1019,28 @@ class Runtime:
             """Snapshot /project/ into a durable private candidate at /workspace/ for coding & checks."""
             try:
                 cand = await self.workspace.open_candidate(run)
+                file_count = len((cand.base_manifest or {}).get("files", {}))
+                self._sandbox_stage(
+                    run.chat_id,
+                    "open",
+                    status="open",
+                    active=True,
+                    streaming=False,
+                    reset_stages=True,
+                    detail=f"{file_count} files snapshotted",
+                    candidate_id=cand.id,
+                    candidate_digest=cand.candidate_digest,
+                    file_count=file_count,
+                    diff=await self._compute_candidate_diff(cand),
+                    logs="",
+                    frames=[],
+                    preview=None,
+                )
                 payload = {
                     "candidate_id": cand.id,
                     "workspace_route": "/workspace/",
                     "base_digest": cand.candidate_digest,
-                    "file_count": len((cand.base_manifest or {}).get("files", {})),
+                    "file_count": file_count,
                     "sandbox_configured": self.sandbox is not None,
                 }
                 status = "success"
@@ -779,6 +1099,63 @@ class Runtime:
                     reuse_cid = None
                     self._candidate_containers.pop(cand.id, None)
 
+                self._sandbox_stage(
+                    run.chat_id,
+                    "packing",
+                    status="running",
+                    active=True,
+                    streaming=True,
+                    reset_stages=True,
+                    detail=command[:120],
+                    candidate_id=cand.id,
+                    image=resolved_img,
+                    layer=layer,
+                    network_mode=network_mode,
+                    command=command,
+                    exit_code=None,
+                    duration_ms=None,
+                    logs=f"$ {command}\n",
+                )
+                if collect_keyframes and layer == "gui":
+                    self._sandbox_state(run.chat_id)["frames"] = []
+
+                async def _on_sandbox_event(event: dict[str, Any]) -> None:
+                    kind = event.get("type")
+                    if kind == "stage":
+                        st = str(event.get("stage", ""))
+                        extra: dict[str, Any] = {}
+                        detail = ""
+                        if "digest" in event:
+                            extra["candidate_digest"] = event["digest"]
+                            detail = f"SHA-256 {str(event['digest'])[:12]}"
+                        if "verified_digest" in event:
+                            extra["verified_digest"] = event["verified_digest"]
+                            detail = f"SHA-256 {str(event['verified_digest'])[:12]}"
+                        if "file_count" in event:
+                            extra["file_count"] = int(event["file_count"])
+                        if "archive_bytes" in event:
+                            extra["archive_bytes"] = int(event["archive_bytes"])
+                            if not detail:
+                                detail = f"{int(event['archive_bytes']) // 1024} KiB"
+                        if st == "executing":
+                            detail = str(event.get("command", command))[:120]
+                        if st != "packing":
+                            self._sandbox_stage(run.chat_id, st, detail=detail, **extra)
+                    elif kind == "log":
+                        text = str(event.get("text", ""))
+                        if text:
+                            self._sandbox_append_log(run.chat_id, text)
+                    elif kind == "frame":
+                        raw_b64 = event.get("data_b64")
+                        name = str(event.get("name", "frame.png"))
+                        sha = str(event.get("sha256", ""))
+                        if isinstance(raw_b64, str) and raw_b64:
+                            try:
+                                png = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+                                self._sandbox_add_frame(run.chat_id, name, sha, png)
+                            except ValueError:
+                                pass
+
                 result = await self.sandbox.run_check(
                     cand_dir,
                     cand.id,
@@ -789,6 +1166,7 @@ class Runtime:
                     timeout_seconds=float(max(1, min(timeout_seconds, 600))),
                     collect_keyframes=bool(collect_keyframes and layer == "gui"),
                     container_id=reuse_cid,
+                    on_event=_on_sandbox_event,
                 )
                 self._candidate_containers[cand.id] = (
                     result.container_id,
@@ -812,6 +1190,13 @@ class Runtime:
                     saved_keyframes.append(
                         {"name": kf.name, "sha256": kf.sha256, "screenshot_id": meta["id"]}
                     )
+                    self._sandbox_add_frame(
+                        run.chat_id,
+                        kf.name,
+                        kf.sha256,
+                        kf.data,
+                        durable_url=f"/api/v1/chats/{run.chat_id}/runs/{run.id}/screenshots/{meta['id']}",
+                    )
 
                 excerpt = (result.stdout + ("\n" + result.stderr if result.stderr else "")).strip()
                 check_rec = await self.store.record_candidate_check(
@@ -829,6 +1214,38 @@ class Runtime:
                     mutated_files=result.mutated_files.to_dict(),
                     keyframes=saved_keyframes,
                     duration_ms=result.duration_ms,
+                )
+                state = self._sandbox_state(run.chat_id)
+                if not state["logs"].strip() or state["logs"].strip() == f"$ {command}":
+                    state["logs"] = f"$ {command}\n{excerpt}"[:24_000]
+                recent_checks = await self.store.list_candidate_checks(cand.id)
+                self._sandbox_stage(
+                    run.chat_id,
+                    "passed" if result.passed else "failed",
+                    status="passed" if result.passed else "failed",
+                    active=True,
+                    streaming=False,
+                    detail=f"exit {result.exit_code} · {result.duration_ms} ms",
+                    candidate_digest=result.settled_manifest.digest,
+                    verified_digest=result.input_digest,
+                    exit_code=result.exit_code,
+                    duration_ms=result.duration_ms,
+                    diff=await self._compute_candidate_diff(cand),
+                    checks=[
+                        {
+                            "id": c.id,
+                            "layer": c.layer,
+                            "command": c.command,
+                            "passed": c.passed,
+                            "exit_code": c.exit_code,
+                            "duration_ms": c.duration_ms,
+                            "settled_digest": c.settled_digest,
+                            "network_mode": c.network_mode,
+                            "image": c.image,
+                            "keyframe_count": len(c.keyframes),
+                        }
+                        for c in recent_checks[:12]
+                    ],
                 )
                 supports_vision = bool(run.selection.get("model", {}).get("supports_vision"))
                 inline_images = bool(supports_vision and result.keyframes)
@@ -870,8 +1287,14 @@ class Runtime:
                         status=status,
                     )
             except SandboxUnavailableError as exc:
+                self._sandbox_stage(
+                    run.chat_id, "failed", status="failed", active=False, streaming=False, detail=str(exc)[:140]
+                )
                 payload, status = {"unavailable": True, "error": str(exc)}, "error"
             except (SandboxError, WorkspaceError, OSError) as exc:
+                self._sandbox_stage(
+                    run.chat_id, "failed", status="failed", active=True, streaming=False, detail=str(exc)[:140]
+                )
                 payload, status = {"error": str(exc)}, "error"
             return ToolMessage(
                 content=json.dumps(payload),
@@ -886,10 +1309,16 @@ class Runtime:
             action: str = "start",
             command: str = "",
             port: int = 4173,
+            path: str = "/",
             image: str = "web",
             candidate_id: str | None = None,
         ) -> ToolMessage:
-            """Start or stop an isolated loopback preview server for Layer 3 visual inspection."""
+            """Start or stop an isolated loopback preview server for Layer 3 visual inspection.
+
+            IMPORTANT: Bind the server to 0.0.0.0 inside the container (e.g. `--host 0.0.0.0`) so
+            Docker's host-loopback port publish (`127.0.0.1:<port>`) can reach it. Pass `path`
+            (e.g. `/tetris.html`) when the built entry file is not `index.html`.
+            """
             if self.sandbox is None:
                 return ToolMessage(
                     content=json.dumps(
@@ -907,6 +1336,8 @@ class Runtime:
                     else:
                         await self.sandbox.stop_preview(cand.container_id, cand.id)
                         payload = {"stopped": True, "candidate_id": cand.id}
+                    self._sandbox_state(run.chat_id)["preview"] = None
+                    self._notify(run.chat_id, "live")
                     status = "success"
                 elif action == "start":
                     if not command.strip():
@@ -926,6 +1357,7 @@ class Runtime:
                         cand.id,
                         command,
                         port=port,
+                        path=path,
                         image=resolved_img,
                         container_id=reuse_cid,
                     )
@@ -936,19 +1368,41 @@ class Runtime:
                         port,
                     )
                     await self.store.update_candidate(cand.id, container_id=handle.container_id)
+                    self._sandbox_stage(
+                        run.chat_id,
+                        "preview",
+                        active=True,
+                        streaming=False,
+                        detail=handle.host_url,
+                        candidate_id=cand.id,
+                        preview={
+                            "host_url": handle.host_url,
+                            "reachable": handle.reachable,
+                            "port": handle.host_port,
+                            "command": command,
+                            "hint": handle.hint,
+                        },
+                    )
                     payload = {
                         "candidate_id": cand.id,
                         "container_id": handle.container_id,
                         "reachable": handle.reachable,
                         "host_url": handle.host_url,
                         "container_url": handle.container_url,
+                        **({"hint": handle.hint} if handle.hint else {}),
                     }
-                    status = "success"
+                    status = "success" if handle.reachable else "error"
                 else:
                     raise WorkspaceError("preview_candidate action must be 'start' or 'stop'.")
             except SandboxUnavailableError as exc:
+                self._sandbox_stage(
+                    run.chat_id, "failed", status="failed", active=False, streaming=False, detail=str(exc)[:140]
+                )
                 payload, status = {"unavailable": True, "error": str(exc)}, "error"
             except (SandboxError, WorkspaceError, OSError) as exc:
+                self._sandbox_stage(
+                    run.chat_id, "failed", status="failed", active=True, streaming=False, detail=str(exc)[:140]
+                )
                 payload, status = {"error": str(exc)}, "error"
             return ToolMessage(
                 content=json.dumps(payload),
@@ -963,6 +1417,9 @@ class Runtime:
         ) -> ToolMessage:
             """Apply verified /workspace/ changes to /project/ after freshness check and readback."""
             try:
+                self._sandbox_stage(
+                    run.chat_id, "applying", status="applying", active=True, streaming=True
+                )
                 receipt = await self.workspace.apply_candidate(
                     run, runtime.tool_call_id, candidate_id=candidate_id
                 )
@@ -973,8 +1430,25 @@ class Runtime:
                         await self.sandbox.cleanup_container(cid, receipt["candidate_id"])
                     except SandboxError:
                         pass
+                self._sandbox_stage(
+                    run.chat_id,
+                    "applied",
+                    status="applied",
+                    active=False,
+                    streaming=False,
+                    detail=f"{len(receipt.get('applied_files', []))} written, {len(receipt.get('deleted_files', []))} deleted",
+                    preview=None,
+                )
                 payload, status = receipt, "success"
             except (WorkspaceError, OSError) as exc:
+                self._sandbox_stage(
+                    run.chat_id,
+                    "failed",
+                    status="failed",
+                    active=True,
+                    streaming=False,
+                    detail=str(exc)[:140],
+                )
                 payload, status = {"error": str(exc), "unfinished": True}, "error"
             return ToolMessage(
                 content=json.dumps(payload),
@@ -999,6 +1473,15 @@ class Runtime:
                         )
                     except SandboxError:
                         receipt["container_removed"] = False
+                self._sandbox_stage(
+                    run.chat_id,
+                    "discarded",
+                    status="discarded",
+                    active=False,
+                    streaming=False,
+                    detail="Container & workspace cleaned up",
+                    preview=None,
+                )
                 payload, status = receipt, "success"
             except (WorkspaceError, OSError) as exc:
                 payload, status = {"error": str(exc)}, "error"
@@ -1046,10 +1529,21 @@ class Runtime:
         legacy = selected.get("execution_id") in self._compatible_execution_ids
         has_knowledge = (
             selected.get("execution_id")
-            in {self.execution_id, self._phase5_v2_execution_id, self._phase5_v1_execution_id}
+            in {
+                self.execution_id,
+                self._phase6_v2_execution_id,
+                self._phase6_v1_execution_id,
+                self._phase5_v2_execution_id,
+                self._phase5_v1_execution_id,
+            }
             and self.knowledge is not None
         )
-        has_coding = selected.get("execution_id") == self.execution_id
+        has_coding = selected.get("execution_id") in {
+            self.execution_id,
+            self._phase6_v3_execution_id,
+            self._phase6_v2_execution_id,
+            self._phase6_v1_execution_id,
+        }
         tools = self.workspace.tools(run)
         coding_tools = self._candidate_tools(run) if has_coding else []
         history_tools = [] if legacy else self.history.tools(run)
@@ -1073,6 +1567,9 @@ class Runtime:
         windows_task = self._windows_task(run)
         current_windows = desktop_actions and selected["execution_id"] in {
             self.execution_id,
+            self._phase6_v3_execution_id,
+            self._phase6_v2_execution_id,
+            self._phase6_v1_execution_id,
             self._phase5_v2_execution_id,
             self._phase5_v1_execution_id,
             self._windows_task_execution_id,
@@ -2178,7 +2675,13 @@ class Runtime:
                     project_context += "\nRecent recorded file outcomes: " + json.dumps(effects)
                 if (
                     run.selection["execution_id"]
-                    in {self.execution_id, self._phase5_v2_execution_id, self._phase5_v1_execution_id}
+                    in {
+                        self.execution_id,
+                        self._phase6_v2_execution_id,
+                        self._phase6_v1_execution_id,
+                        self._phase5_v2_execution_id,
+                        self._phase5_v1_execution_id,
+                    }
                     and self.knowledge is not None
                     and self.settings.memory.briefing_limit > 0
                 ):
@@ -2720,6 +3223,7 @@ class Runtime:
                     "run_id": run.id,
                     "text": live["text"],
                     "work_trace": self._project_trace(run),
+                    "sandbox": self.sandbox_live(chat_id),
                 }
         return None
 
@@ -2814,6 +3318,7 @@ class Runtime:
             "memory_status": await self.memory_status(chat.project_id)
             if chat.project_id
             else None,
+            "sandbox": await self.sandbox_snapshot(chat_id),
         }
 
     async def close(self) -> None:

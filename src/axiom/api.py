@@ -254,6 +254,7 @@ async def _snapshot(runtime: Runtime, chat_id: str) -> dict:
         "pending_review": _review_view(view.get("pending_review")),
         "usage": _usage_view(view.get("usage", {})),
         "memory_status": view.get("memory_status"),
+        "sandbox": view.get("sandbox"),
     }
 
 
@@ -279,14 +280,14 @@ async def _events(runtime: Runtime, chat_id: str) -> AsyncIterator[str]:
                 yield _event("snapshot", snapshot)
             live = runtime.live_update(chat_id)
             if live is not None and live["run_id"] == active_run_id:
-                yield _event(
-                    "live",
-                    {
-                        "run_id": live["run_id"],
-                        "text": live["text"],
-                        "work_trace": _trace_view(live["work_trace"]),
-                    },
-                )
+                live_payload = {
+                    "run_id": live["run_id"],
+                    "text": live["text"],
+                    "work_trace": _trace_view(live["work_trace"]),
+                }
+                if live.get("sandbox") is not None:
+                    live_payload["sandbox"] = live["sandbox"]
+                yield _event("live", live_payload)
             while True:
                 try:
                     update = await asyncio.wait_for(pending.get(), timeout=15)
@@ -327,6 +328,7 @@ def register_api(app: FastAPI, settings: Settings) -> None:
                 server.key == "windows" and server.enabled for server in settings.mcp_servers
             ),
             "memory_enabled": settings.memory.enabled,
+            "sandbox_enabled": settings.sandbox is not None,
         }
 
     @router.post("/windows/folder-picker", dependencies=json_body)
@@ -428,6 +430,25 @@ def register_api(app: FastAPI, settings: Settings) -> None:
         png = await _command(runtime.store.read_screenshot(chat_id, run_id, screenshot_id))
         if png is None:
             raise HTTPException(404, "Screenshot not found in this run.")
+        return Response(
+            png,
+            media_type=SCREENSHOT_MIME,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+            },
+        )
+
+    @router.get("/chats/{chat_id}/sandbox/frames/{frame_id}")
+    async def read_sandbox_frame(
+        request: Request, chat_id: str, frame_id: str
+    ) -> Response:
+        runtime = _runtime(request)
+        await _chat(runtime, chat_id)
+        png = runtime.read_sandbox_frame(chat_id, frame_id)
+        if png is None:
+            raise HTTPException(404, "Sandbox frame not found.")
         return Response(
             png,
             media_type=SCREENSHOT_MIME,

@@ -2,16 +2,15 @@
 
 **Research date:** 4 November 2026, Asia/Kolkata.  
 **Deployment amendment:** 6 November 2026 — user direction adds a maintained AXIOM application container and Docker Compose from Phase 0; the phase guide carries the implementation details.  
-**Project status (14 December 2026):** Phases 0–5 are complete and tested, including Phase 4A MCP/browser, 4B Windows MCP, 4C research/personal tools, and Phase 5 source-backed derived memory (LangMem + `AsyncSqliteStore`, verified both offline and in live multi-chat production). Phase 6 (candidate coding, isolated Docker checks, 3-layer GUI verification, and freshness-checked application) is locked and next. Phase 7 remains planned. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), and [compatibility evidence](docs/compatibility.md).
+**Project status (15 December 2026):** Phases 0–6 are complete and tested, including Phase 4A MCP/browser, 4B Windows MCP, 4C research/personal tools, Phase 5 source-backed derived memory (LangMem + `AsyncSqliteStore`), and Phase 6 candidate coding (`/workspace/` vs `/project/`), narrow host Docker runner (`axiom.sandbox_runner`), 3-layer logic + Playwright GUI + visual verification, **Live Sandbox Inspector** UI with HTTP-verified loopback preview, and safe nested directory creation. Phase 7 remains planned. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), [Phase 6 implementation](docs/phase-6-implementation.md), [Run guide](Axiom_run_guide.md), and [compatibility evidence](docs/compatibility.md).
 **Purpose:** preserve AARHA's useful capabilities while replacing its competing execution paths with maintained components and a small amount of application code.
 
 ### Current project position
 
 | State | Phases | Summary |
 |---|---|---|
-| Complete and tested | 0–5 | Runnable durable AXIOM core, React workspace, scoped project files and approvals, exact FTS5 project history, MCP foundation, browser/Windows/web/Google integrations, and source-backed LangMem derived memory. |
-| Next (locked) | 6 | Candidate coding (`/workspace/` vs `/project/`), narrow host Docker runner, 3-layer logic + programmatic Playwright GUI + visual verification, and freshness-checked application. |
-| Planned | 7 | Daily-use qualification and individually selected extensions. |
+| Complete and tested | 0–6 | Runnable durable AXIOM core, React workspace, scoped project files with safe nested directory creation and approvals, exact FTS5 project history, MCP foundation, browser/Windows/web/Google integrations, source-backed LangMem derived memory, and Phase 6 Docker candidate coding with 3-layer verification and Live Sandbox Inspector UI. |
+| Next (planned) | 7 | Daily-use qualification and individually selected extensions. |
 
 This is the current delivery status. The historical research notes below describe what had or had not been verified when the research was first written; they do not override later implementation and acceptance evidence.
 

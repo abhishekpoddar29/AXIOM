@@ -524,3 +524,12 @@ async def test_cancellation_drains_actual_writer_and_journal_before_revocation(
     operation = (await store.list_operations(run_id=run.id))[0]
     assert operation.status == "verified"
     assert (await service.capture(project.id))["revoked"]
+
+
+@pytest.mark.asyncio
+async def test_save_creates_missing_nested_project_directories_safely(workspace):
+    service, _store, root, _project, new_run = workspace
+    run = await new_run("Create nested module")
+    receipt = await service.save(run, "nested-save", "/project/src/audio/sfx.ts", "export {};\n")
+    assert receipt["verified"] is True
+    assert (root / "src" / "audio" / "sfx.ts").read_bytes() == b"export {};\n"

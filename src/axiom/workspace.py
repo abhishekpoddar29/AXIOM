@@ -913,7 +913,10 @@ class Workspace:
                 } and not path.replace("\\", "/").startswith("/project/"):
                     continue
                 relative = _relative(path)
-                snapshot = await self._snapshot(root, relative)
+                allow_new_dir = action.get("name") in {"write_file", "save_document"}
+                snapshot = await self._snapshot(
+                    root, relative, allow_missing_parent=allow_new_dir
+                )
                 result[f"/project/{relative}"] = {
                     "exists": snapshot is not None,
                     "digest": snapshot["digest"] if snapshot else None,
@@ -997,6 +1000,8 @@ class Workspace:
             return result.get("identity")
 
         def apply():
+            if kind != "delete" and fresh is None:
+                self._ensure_parent_dirs_safe(root, relative)
             path = self._target(root, relative, missing=True)
             if kind == "delete":
                 path.unlink()
@@ -1039,7 +1044,8 @@ class Workspace:
     ):
         async with self.effect_lock(run.project_id):
             root = await self._validate(run)
-            snapshot = await self._snapshot(root, relative)
+            allow_new_dir = kind in {"write_file", "save_document"}
+            snapshot = await self._snapshot(root, relative, allow_missing_parent=allow_new_dir)
             current_run = await self.store.get_run(run.id)
             approved = (current_run.outcome.get("review_decision") or {}).get("preconditions", {})
             canonical = f"/project/{relative}"
@@ -1249,7 +1255,7 @@ class Workspace:
                             "Read the current destination before explicitly overwriting it."
                         )
                 await self._validate(run)
-                fresh = await self._snapshot(root, relative)
+                fresh = await self._snapshot(root, relative, allow_missing_parent=allow_new_dir)
                 current_run = await self.store.get_run(run.id)
                 approved = (current_run.outcome.get("review_decision") or {}).get(
                     "preconditions", {}
