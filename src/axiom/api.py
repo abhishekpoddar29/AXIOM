@@ -42,11 +42,20 @@ class _WorkspaceBody(_Body):
     expected_revision: int = Field(ge=0, strict=True)
 
 
+class _AttachmentBody(_Body):
+    name: str = Field(min_length=1, max_length=120)
+    kind: Literal["image", "text"]
+    mime_type: str = Field(default="text/plain", max_length=80)
+    data_b64: str | None = None
+    content: str | None = None
+
+
 class _MessageBody(_Body):
-    text: str
+    text: str = ""
     model_key: str
     submission_id: str = Field(min_length=1)
     windows_task: bool = Field(default=False, strict=True)
+    attachments: list[_AttachmentBody] = Field(default_factory=list, max_length=6)
 
 
 class _SourceBody(_Body):
@@ -157,6 +166,7 @@ def _run_view(row: dict, trace: dict) -> dict:
         "work_trace": trace,
         "usage": _usage_view(row.get("usage", {})),
         "screenshots": row.get("screenshots", []),
+        "attachments": row.get("attachments", []),
         "outcome": {
             **_pick(outcome, "reason", "message", "error_type"),
             "workspace_effects": [
@@ -313,7 +323,14 @@ def register_api(app: FastAPI, settings: Settings) -> None:
         projects = await _runtime(request).store.list_projects()
         return {
             "projects": [{"id": project.id, "name": project.name} for project in projects],
-            "models": [{"key": model.key, "label": model.label} for model in settings.models.values()],
+            "models": [
+                {
+                    "key": model.key,
+                    "label": model.label,
+                    "supports_vision": model.supports_vision,
+                }
+                for model in settings.models.values()
+            ],
             "mounts": [
                 {
                     "id": mount.id,
@@ -330,6 +347,13 @@ def register_api(app: FastAPI, settings: Settings) -> None:
             "memory_enabled": settings.memory.enabled,
             "sandbox_enabled": settings.sandbox is not None,
         }
+
+    @router.get("/system/status")
+    async def system_status(request: Request) -> dict:
+        runtime = _runtime(request)
+        live = await _command(runtime.system_status())
+        diagnostics = getattr(request.app.state, "diagnostics", {})
+        return {"diagnostics": diagnostics, **live}
 
     @router.post("/windows/folder-picker", dependencies=json_body)
     async def pick_windows_folder(request: Request, body: _Body) -> dict | None:
@@ -459,6 +483,26 @@ def register_api(app: FastAPI, settings: Settings) -> None:
             },
         )
 
+    @router.get("/chats/{chat_id}/attachments/{attachment_id}")
+    async def read_attachment(
+        request: Request, chat_id: str, attachment_id: str
+    ) -> Response:
+        runtime = _runtime(request)
+        await _chat(runtime, chat_id)
+        found = await _command(runtime.read_attachment(chat_id, attachment_id))
+        if found is None:
+            raise HTTPException(404, "Attachment not found in this chat.")
+        raw, mime_type, _name = found
+        return Response(
+            raw,
+            media_type=mime_type,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+            },
+        )
+
     @router.get("/chats/{chat_id}/sources/{source_id}")
     async def read_source(
         request: Request, chat_id: str, source_id: str, revision: int | None = None,
@@ -481,9 +525,16 @@ def register_api(app: FastAPI, settings: Settings) -> None:
     async def submit_message(request: Request, chat_id: str, body: _MessageBody) -> dict:
         runtime = _runtime(request)
         return _ack(
-            await _command(runtime.submit(
-                chat_id, body.text, body.model_key, body.submission_id, windows_task=body.windows_task,
-            ))
+            await _command(
+                runtime.submit(
+                    chat_id,
+                    body.text,
+                    body.model_key,
+                    body.submission_id,
+                    windows_task=body.windows_task,
+                    attachments=[item.model_dump() for item in body.attachments] or None,
+                )
+            )
         )
 
     @router.post("/chats/{chat_id}/runs/{run_id}/stop")

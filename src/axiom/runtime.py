@@ -57,6 +57,7 @@ from axiom._checkpoint_compat import (
     PHASE6_V2_SANDBOX_SHA256,
     PHASE6_V2_WORKSPACE_SHA256,
     PHASE6_V3_RUNTIME_SHA256,
+    PHASE6_V4_RUNTIME_SHA256,
     PROJECT_RUNTIME_SHA256,
     REACT_RUNTIME_SHA256,
     WIKIPEDIA_BROWSER_SHA256,
@@ -78,6 +79,12 @@ from axiom._checkpoint_compat import (
     WINDOWS_TOOLS_PROMPT,
     WINDOWS_TOOLS_RUNTIME_SHA256,
     WINDOWS_TOOLS_SOURCE_SHA256,
+)
+from axiom.attachments import (
+    build_human_content,
+    delete_chat_attachments,
+    read_attachment_bytes,
+    save_attachments,
 )
 from axiom.browser import (
     BROWSER_INTERACTION_PROMPT,
@@ -517,6 +524,28 @@ class Runtime:
                 ).hexdigest(),
             }
         )
+        self._phase6_v4_execution_id = _digest(
+            {
+                **windows_task_base,
+                "application_schema": SCHEMA_VERSION,
+                "workspace_source": execution["workspace_source"],
+                "topology": "phase6-candidate-coding-v1",
+                "prompt": windows_task_base["prompt"] + KNOWLEDGE_PROMPT + CODING_PROMPT,
+                "runtime_source": PHASE6_V4_RUNTIME_SHA256,
+                "memory_source": hashlib.sha256(
+                    b"".join(
+                        Path(__file__).with_name(name).read_bytes()
+                        for name in ("memory.py", "memory_worker.py")
+                    )
+                ).hexdigest(),
+                "sandbox_source": hashlib.sha256(
+                    b"".join(
+                        Path(__file__).with_name(name).read_bytes()
+                        for name in ("snapshot.py", "sandbox.py")
+                    )
+                ).hexdigest(),
+            }
+        )
         self.execution_id = _digest(
             {
                 **windows_task_base,
@@ -723,6 +752,7 @@ class Runtime:
                 self._phase6_v1_execution_id,
                 self._phase6_v2_execution_id,
                 self._phase6_v3_execution_id,
+                self._phase6_v4_execution_id,
             ):
                 continue
             if captured != current[key]:
@@ -736,6 +766,7 @@ class Runtime:
     def _uses_browser_actions(self, run: Run) -> bool:
         return run.selection.get("execution_id") in {
             self.execution_id,
+            self._phase6_v4_execution_id,
             self._phase6_v3_execution_id,
             self._phase6_v2_execution_id,
             self._phase6_v1_execution_id,
@@ -754,6 +785,8 @@ class Runtime:
         return (
             run.selection.get("execution_id") in {
                 self.execution_id,
+                self._phase6_v4_execution_id,
+                self._phase6_v3_execution_id,
                 self._phase6_v2_execution_id,
                 self._phase6_v1_execution_id,
                 self._phase5_v2_execution_id,
@@ -1531,6 +1564,8 @@ class Runtime:
             selected.get("execution_id")
             in {
                 self.execution_id,
+                self._phase6_v4_execution_id,
+                self._phase6_v3_execution_id,
                 self._phase6_v2_execution_id,
                 self._phase6_v1_execution_id,
                 self._phase5_v2_execution_id,
@@ -1540,6 +1575,7 @@ class Runtime:
         )
         has_coding = selected.get("execution_id") in {
             self.execution_id,
+            self._phase6_v4_execution_id,
             self._phase6_v3_execution_id,
             self._phase6_v2_execution_id,
             self._phase6_v1_execution_id,
@@ -1567,6 +1603,7 @@ class Runtime:
         windows_task = self._windows_task(run)
         current_windows = desktop_actions and selected["execution_id"] in {
             self.execution_id,
+            self._phase6_v4_execution_id,
             self._phase6_v3_execution_id,
             self._phase6_v2_execution_id,
             self._phase6_v1_execution_id,
@@ -2593,8 +2630,14 @@ class Runtime:
                     )
 
     async def submit(
-        self, chat_id: str, text: str, model_key: str, submission_id: str, *,
+        self,
+        chat_id: str,
+        text: str,
+        model_key: str,
+        submission_id: str,
+        *,
         windows_task: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> Run:
         async with self._controls:
             if self._closing:
@@ -2604,10 +2647,23 @@ class Runtime:
                 if "windows" not in selection["mcp_servers"]:
                     raise ValueError("Enable the Windows MCP profile to submit a Windows task.")
                 selection["windows_task"] = True
-            delivery = personality_prompt(self.settings.personality, text)
+            saved_attachments: list[dict[str, Any]] = []
+            if attachments:
+                saved_attachments = save_attachments(
+                    self.settings.data_dir,
+                    chat_id,
+                    attachments,
+                    supports_vision=bool(selection["model"]["supports_vision"]),
+                )
+                selection["attachments"] = saved_attachments
+            effective_text = text
+            if not effective_text.strip() and saved_attachments:
+                names = ", ".join(item["name"] for item in saved_attachments)
+                effective_text = f"Attached: {names}"
+            delivery = personality_prompt(self.settings.personality, effective_text)
             if delivery:
                 selection["personality_prompt"] = delivery
-            run, _created = await self.store.submit(chat_id, submission_id, text, selection)
+            run, _created = await self.store.submit(chat_id, submission_id, effective_text, selection)
             self._notify(chat_id)
             self._ensure_worker(chat_id)
             return run
@@ -2677,6 +2733,8 @@ class Runtime:
                     run.selection["execution_id"]
                     in {
                         self.execution_id,
+                        self._phase6_v4_execution_id,
+                        self._phase6_v3_execution_id,
                         self._phase6_v2_execution_id,
                         self._phase6_v1_execution_id,
                         self._phase5_v2_execution_id,
@@ -2731,10 +2789,17 @@ class Runtime:
                     await self.workspace.check_review_snapshot(run, accepted.get("preconditions", {}))
                 payload = Command(resume=accepted["decisions"])
             else:
+                user_content = build_human_content(
+                    self.settings.data_dir,
+                    run.chat_id,
+                    source.content,
+                    run.selection.get("attachments") or [],
+                    supports_vision=bool(run.selection["model"]["supports_vision"]),
+                )
                 payload = (
                     None
                     if self._belongs(snapshot, run)
-                    else {"messages": [HumanMessage(content=source.content, id=run.user_source_id)]}
+                    else {"messages": [HumanMessage(content=user_content, id=run.user_source_id)]}
                 )
             stream_started = True
             stream = agent.astream(
@@ -3074,6 +3139,7 @@ class Runtime:
         if deletion.completed_at is None:
             await self._close_browser_session(deletion.thread_id)
             await self.saver.adelete_thread(deletion.thread_id)
+            delete_chat_attachments(self.settings.data_dir, chat_id)
             await self.store.finish_chat_deletion(chat_id)
 
     async def _recover_chat_deletions(self) -> None:
@@ -3105,6 +3171,7 @@ class Runtime:
                 if chat.completed_at is None:
                     await self._close_browser_session(chat.thread_id)
                     await self.saver.adelete_thread(chat.thread_id)
+                    delete_chat_attachments(self.settings.data_dir, chat.chat_id)
             if self.knowledge is not None:
                 await self.knowledge.purge_project(deletion.project_id)
             for cand in await self.store.list_candidates(deletion.project_id):
@@ -3188,6 +3255,68 @@ class Runtime:
                 self._notify(chat.id)
         except Exception:
             pass
+
+    async def read_attachment(
+        self, chat_id: str, attachment_id: str
+    ) -> tuple[bytes, str, str] | None:
+        for run in await self.store.list_runs(chat_id):
+            for item in run.selection.get("attachments") or []:
+                if isinstance(item, dict) and item.get("id") == attachment_id:
+                    raw = read_attachment_bytes(self.settings.data_dir, chat_id, item)
+                    if raw is None:
+                        return None
+                    return (
+                        raw,
+                        str(item.get("mime_type") or "application/octet-stream"),
+                        str(item.get("name") or "attachment"),
+                    )
+        return None
+
+    async def system_status(self) -> dict:
+        sandbox_info: dict[str, Any] = {
+            "configured": self.sandbox is not None,
+            "available": False,
+            "reason": "disabled",
+            "images": {},
+        }
+        if self.sandbox is not None:
+            try:
+                preflight = await asyncio.wait_for(self.sandbox.preflight(), timeout=2.5)
+                sandbox_info = {
+                    "configured": True,
+                    "available": preflight.available,
+                    "reason": preflight.reason,
+                    "images": preflight.images,
+                }
+            except TimeoutError:
+                sandbox_info["reason"] = "preflight_timeout"
+            except Exception as exc:
+                sandbox_info["reason"] = type(exc).__name__
+        active_runs = sum(1 for task in self._running.values() if not task.done())
+        return {
+            "active_runs": active_runs,
+            "sandbox": sandbox_info,
+            "windows_connector": {
+                "configured": self.settings.windows_connector is not None,
+                "url": self.settings.windows_connector.url
+                if self.settings.windows_connector
+                else None,
+            },
+            "memory": {
+                "enabled": self.settings.memory.enabled,
+                "extraction_model": self.settings.memory.extraction_model,
+                "semantic_index": self.settings.memory.semantic_index,
+            },
+            "mcp_servers": [
+                {
+                    "key": srv.key,
+                    "enabled": srv.enabled,
+                    "transport": srv.transport,
+                    "tool_count": len(srv.tools),
+                }
+                for srv in self.settings.mcp_servers
+            ],
+        }
 
     async def memory_status(self, project_id: str) -> dict:
         state = await self.store.project_memory_state(project_id)
@@ -3286,6 +3415,18 @@ class Runtime:
                     "usage": run.outcome.get("usage", {}),
                     "work_trace": self._project_trace(run),
                     "screenshots": screenshots.get(run.id, []),
+                    "attachments": [
+                        {
+                            "id": item["id"],
+                            "name": item["name"],
+                            "kind": item["kind"],
+                            "mime_type": item["mime_type"],
+                            "bytes": item["bytes"],
+                            "sha256": item["sha256"],
+                        }
+                        for item in (run.selection.get("attachments") or [])
+                        if isinstance(item, dict) and "id" in item
+                    ],
                 }
             )
         active = next((run for run in runs if run.status not in TERMINAL_STATUSES), None)

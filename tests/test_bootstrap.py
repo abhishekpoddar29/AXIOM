@@ -88,7 +88,7 @@ def test_health_and_diagnostics_never_expose_secret_values(tmp_path, monkeypatch
     app = create_app(settings_for(tmp_path))
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
-        assert client.get("/healthz").json()["phase"] == 2
+        assert client.get("/healthz").json()["phase"] == 7
         report = client.get("/diagnostics").json()
         assert report["status"] == "ok"
         assert report["credential"]["present"] is True

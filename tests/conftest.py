@@ -7,4 +7,3 @@ import os
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 os.environ["LANGSMITH_TRACING"] = "false"
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
-os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"

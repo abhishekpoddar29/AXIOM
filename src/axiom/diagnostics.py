@@ -15,7 +15,7 @@ from axiom.config import Settings
 
 CORE_MODULES = {
     "deepagents": "deepagents",
-    "gradio": "gradio",
+    "fastapi": "fastapi",
     "langchain": "langchain",
     "langchain-core": "langchain_core",
     "langchain-litellm": "langchain_litellm",
@@ -85,7 +85,7 @@ def build_report(settings: Settings) -> dict:
     return {
         "application": settings.name,
         "version": __version__,
-        "phase": 2,
+        "phase": 7,
         "status": "ok" if healthy else "failed",
         "python": platform.python_version(),
         "platform": platform.system(),
@@ -117,6 +117,11 @@ def build_report(settings: Settings) -> dict:
             "history": "available",
             "connected_tools": "available_when_configured",
             "derived_memory": derived_memory_status,
-            "generated_code_execution": "phase_6",
+            "generated_code_execution": (
+                "available_when_configured" if settings.sandbox is not None else "disabled"
+            ),
+            "windows_connector": (
+                "configured" if settings.windows_connector is not None else "disabled"
+            ),
         },
     }

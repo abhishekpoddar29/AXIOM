@@ -2,15 +2,15 @@
 
 **Research date:** 4 November 2026, Asia/Kolkata.  
 **Deployment amendment:** 6 November 2026 — user direction adds a maintained AXIOM application container and Docker Compose from Phase 0; the phase guide carries the implementation details.  
-**Project status (15 December 2026):** Phases 0–6 are complete and tested, including Phase 4A MCP/browser, 4B Windows MCP, 4C research/personal tools, Phase 5 source-backed derived memory (LangMem + `AsyncSqliteStore`), and Phase 6 candidate coding (`/workspace/` vs `/project/`), narrow host Docker runner (`axiom.sandbox_runner`), 3-layer logic + Playwright GUI + visual verification, **Live Sandbox Inspector** UI with HTTP-verified loopback preview, and safe nested directory creation. Phase 7 remains planned. See [Phase 4 acceptance](docs/Phase-4_initial_discussion.md), [Phase 5 implementation](docs/phase-5-implementation.md), [Phase 6 implementation](docs/phase-6-implementation.md), [Run guide](Axiom_run_guide.md), and [compatibility evidence](docs/compatibility.md).
+**Project status (17 December 2026):** Phases 0–7 are complete and tested, including Phase 4A–4C MCP/browser/Windows/web/Google tools, Phase 5 source-backed LangMem derived memory, Phase 6 Docker candidate coding + 3-layer verification + Live Sandbox Inspector + safe nested directory creation, and Phase 7 Gradio removal, model-level image/text attachments, `#0b1114` Liquid Glass Obsidian IDE UI with single-line agent work streaming buffer, Memory & System drawers, WAL-safe backup/restore CLI, Windows Startup Tray, and daily-use acceptance tests. Next planned milestone: **Phase 8 (AXIOM Cloud Beta — Option A)** in [Axiom_deployment_beta.md](Axiom_deployment_beta.md). See [operations](docs/operations.md) and [acceptance](docs/acceptance.md).
 **Purpose:** preserve AARHA's useful capabilities while replacing its competing execution paths with maintained components and a small amount of application code.
 
 ### Current project position
 
 | State | Phases | Summary |
 |---|---|---|
-| Complete and tested | 0–6 | Runnable durable AXIOM core, React workspace, scoped project files with safe nested directory creation and approvals, exact FTS5 project history, MCP foundation, browser/Windows/web/Google integrations, source-backed LangMem derived memory, and Phase 6 Docker candidate coding with 3-layer verification and Live Sandbox Inspector UI. |
-| Next (planned) | 7 | Daily-use qualification and individually selected extensions. |
+| Complete and tested | 0–7 | Full local-first AXIOM core: React `#0b1114` Liquid Glass Obsidian IDE UI (legacy Gradio retired), model-level image/text attachments, scoped project files with safe nested folder creation, exact FTS5 history, MCP/browser/Windows/web/Google tools, LangMem derived memory + Memory Inspector, Phase 6 Docker 3-layer verification + Live Sandbox Inspector, WAL-safe backup/restore CLI, Windows Startup Tray, and daily-use acceptance suite. |
+| Next (planned) | 8 | AXIOM Cloud Beta (Option A — Fly.io per-user microVMs, E2B Firecracker sandboxes, Google OAuth 2.0, optional `axiom-bridge` companion). See [Axiom_deployment_beta.md](Axiom_deployment_beta.md). |
 
 This is the current delivery status. The historical research notes below describe what had or had not been verified when the research was first written; they do not override later implementation and acceptance evidence.
 

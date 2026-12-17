@@ -3,12 +3,15 @@ export type Chat = { id: string; title: string; project_id: string | null };
 export type Mode = "discussion" | "readonly" | "edit" | "review";
 export type Mount = { id: string; host_path: string; container_path: string };
 export type FolderChoice = { mount_id: string; folder: string; host_path?: string };
+export type WorkspaceModel = { key: string; label: string; supports_vision?: boolean };
 export type Workspace = {
   projects: Project[];
-  models: { key: string; label: string }[];
+  models: WorkspaceModel[];
   mounts: Mount[];
   default_model: string;
+  windows_connector?: boolean;
   windows_tasks?: boolean;
+  memory_enabled?: boolean;
   sandbox_enabled?: boolean;
 };
 export type Binding = {
@@ -46,6 +49,18 @@ export type Review = {
   desktop_target?: { app: string; window_title: string; control: string; handoff_seconds: number };
   windows_targets?: Record<string, { target: string; resolved_args: Record<string, unknown> }>;
 };
+export type WorkTraceEntry = {
+  id: string;
+  kind: string;
+  name?: string;
+  text?: string;
+  status?: string;
+  mcp?: {
+    server?: string;
+    status?: string;
+    stage?: string;
+  };
+};
 export type WorkTrace = {
   id: string;
   status: string;
@@ -53,7 +68,7 @@ export type WorkTrace = {
   started_at?: string | null;
   elapsed_ms?: number | null;
   timing_incomplete?: boolean;
-  entries: { id: string; kind: string; text?: string; status?: string }[];
+  entries: WorkTraceEntry[];
 };
 export type Effect = {
   operation_id: string;
@@ -71,6 +86,24 @@ export type Usage = { input_tokens?: number; output_tokens?: number; total_token
 export type Screenshot = { id: string } & (
   { page_url: string } | { window_title: string }
 );
+export type AttachmentDraft = {
+  id: string;
+  name: string;
+  kind: "image" | "text";
+  mime_type: string;
+  bytes: number;
+  data_b64?: string;
+  content?: string;
+  preview_url?: string;
+};
+export type RunAttachment = {
+  id: string;
+  name: string;
+  kind: "image" | "text";
+  mime_type: string;
+  bytes: number;
+  sha256: string;
+};
 export type Run = {
   id: string;
   status: string;
@@ -79,6 +112,7 @@ export type Run = {
   work_trace: WorkTrace;
   usage: Usage;
   screenshots?: Screenshot[];
+  attachments?: RunAttachment[];
   outcome: {
     reason?: string;
     message?: string;
@@ -153,6 +187,67 @@ export type SandboxState = {
   checks: SandboxCheckSummary[];
   updated_at?: string;
 };
+export type MemoryStatus = {
+  enabled: boolean;
+  status: string;
+  pending: boolean;
+  cursor_seq: number;
+  publication_seq: number;
+  record_count: number;
+  last_error?: string | null;
+  updated_at?: string | null;
+};
+export type MemoryItem = {
+  record_id: string;
+  kind: string;
+  status: string;
+  summary: string;
+  detail?: string;
+  source_ids: string[];
+  supersedes?: string | null;
+  created_at?: string;
+};
+export type MemoryResponse = {
+  status: MemoryStatus;
+  items: MemoryItem[];
+  next_cursor?: string | null;
+};
+export type SystemStatus = {
+  active_runs: number;
+  sandbox: {
+    configured: boolean;
+    available: boolean;
+    reason: string;
+    images: Record<string, string | null>;
+  };
+  windows_connector: {
+    configured: boolean;
+    url: string | null;
+  };
+  memory: {
+    enabled: boolean;
+    extraction_model: string;
+    semantic_index: boolean;
+  };
+  mcp_servers: {
+    key: string;
+    enabled: boolean;
+    transport: string;
+    tool_count: number;
+  }[];
+  diagnostics: {
+    application?: string;
+    version?: string;
+    phase?: number;
+    status?: string;
+    python?: string;
+    platform?: string;
+    credential?: { environment_variable: string; present: boolean };
+    models?: { key: string; label: string; model: string; supports_vision: boolean }[];
+    checks?: Record<string, { status: string; [key: string]: unknown }>;
+    features?: Record<string, string>;
+  };
+};
 export type Snapshot = {
   chat: Chat;
   messages: Message[];
@@ -164,6 +259,8 @@ export type Snapshot = {
   can_resume: boolean;
   project_binding: Binding | null;
   pending_review: Review | null;
+  usage?: Usage;
+  memory_status?: MemoryStatus | null;
   sandbox?: SandboxState | null;
 };
 export type Live = {
@@ -177,8 +274,11 @@ export const API = "/api/v1";
 export const chatPath = (id: string) => `/chats/${encodeURIComponent(id)}`;
 export const screenshotPath = (chatId: string, runId: string, id: string) =>
   `${API}${chatPath(chatId)}/runs/${encodeURIComponent(runId)}/screenshots/${encodeURIComponent(id)}`;
+export const attachmentPath = (chatId: string, id: string) =>
+  `${API}${chatPath(chatId)}/attachments/${encodeURIComponent(id)}`;
 export const projectPath = (id: string) => `/projects/${encodeURIComponent(id)}`;
 export const projectWorkspacePath = (id: string) => `${projectPath(id)}/workspace`;
+export const projectMemoryPath = (id: string) => `${projectPath(id)}/memory`;
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {

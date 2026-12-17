@@ -1,4 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
-  <rect width="40" height="40" rx="10" fill="#7A1C1C"/>
-  <path d="M10 27 20 10l10 17M14 21h12M17 27h6" fill="none" stroke="#f8d9d5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="obs-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#192329"/>
+      <stop offset="48%" stop-color="#0b1114"/>
+      <stop offset="100%" stop-color="#05080a"/>
+    </linearGradient>
+    <linearGradient id="glass-sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="42%" stop-color="#67e8f9" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#d9f4ff" stop-opacity="0.48"/>
+      <stop offset="45%" stop-color="#38bdf8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#f4fbff"/>
+      <stop offset="100%" stop-color="#b6dce8"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="38" height="38" rx="10" fill="url(#obs-bg)" stroke="url(#rim)" stroke-width="1.2"/>
+  <rect x="2" y="2" width="36" height="17" rx="8.5" fill="url(#glass-sheen)"/>
+  <path d="M11 27.5 20 11l9 16.5M14.5 21.8h11M17.2 27.5h5.6" fill="none" stroke="url(#glyph)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

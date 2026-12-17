@@ -157,6 +157,22 @@ These automated checks do not replace live acceptance of provider-backed or Wind
 - External model and MCP providers process the data required by the selected request. Review their policies and do not send data you are not authorized to share.
 - Windows task mode authorizes a bounded user-requested workflow; supervise it and do not treat it as unrestricted or risk-free automation.
 
+## Operations, Backup & Windows Startup Tray
+
+```powershell
+# WAL-safe SQLite + managed artifacts backup (excludes Google OAuth creds by default)
+uv run python -m axiom backup .\backups\axiom-snap.tar.gz
+
+# Lease-guarded verified restore (stop AXIOM first; pass --force to replace an existing DB)
+uv run python -m axiom restore .\backups\axiom-snap.tar.gz --force
+
+# Native Windows Startup Tray launcher (left-click opens UI, right-click controls server)
+uv run python -m axiom tray
+uv run python -m axiom tray --install-startup
+```
+
+See [docs/operations.md](docs/operations.md) and [docs/acceptance.md](docs/acceptance.md) for the full runbook and verification evidence.
+
 ## Project status
 
-**Phases 0–6 are complete and verified (15 December 2026).** AXIOM ships local durable chat, scoped project files with safe nested directory creation and HITL approvals, exact FTS5 history, Phase 4 MCP/browser/Windows/web/Google integrations, Phase 5 source-backed LangMem derived memory, and Phase 6 isolated Docker candidate coding with 3-layer verification and the **Live Sandbox Inspector** UI (live pipeline, streaming terminal, GUI keyframe filmstrip, file diff, and HTTP-verified loopback preview). **Phase 7** (daily-use qualification and optional adapters such as voice, tray launcher, or schedules) is next.
+**Phases 0–7 are complete and verified (17 December 2026).** AXIOM ships local durable chat, scoped project files with safe nested directory creation and HITL approvals, exact FTS5 history, Phase 4 MCP/browser/Windows/web/Google integrations, Phase 5 source-backed LangMem derived memory, Phase 6 isolated Docker candidate coding with 3-layer verification and the **Live Sandbox Inspector** UI, and **Phase 7**: full Gradio retirement, model-level image/text attachments, `#0b1114` Liquid Glass Dark Obsidian IDE UI (with single-line live agent work streaming buffer, Project Memory Inspector, and System Status drawer), WAL-safe `backup`/`restore` CLI, native Windows Startup Tray (`python -m axiom tray`), and daily-use reliability suite. Next planned milestone: **Phase 8 (AXIOM Cloud Beta — Option A)** in [Axiom_deployment_beta.md](Axiom_deployment_beta.md).

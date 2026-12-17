@@ -20,7 +20,6 @@ from uuid import uuid4
 # Set offline defaults before importing SDK/model/UI libraries. Never load .env.
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 os.environ["LANGSMITH_TRACING"] = "false"
-os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
 os.environ["AXIOM_RUN_LIVE"] = "0"
 os.environ.pop("DEEPSEEK_API_KEY", None)
 
@@ -124,7 +123,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=7861)
     parser.add_argument("--data-dir", type=Path)
-    parser.add_argument("--legacy-ui", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     data_dir = args.data_dir or root / ".data" / "ui-preview"
@@ -136,7 +134,7 @@ def main() -> None:
     )
     # Only this injected offline implementation can execute model turns.
     bundle = root / "ui" / "dist"
-    frontend = bundle if not args.legacy_ui and (bundle / "index.html").is_file() else None
+    frontend = bundle if (bundle / "index.html").is_file() else None
     app = create_app(settings, model_factory=PreviewDriver().factory, frontend_dir=frontend)
 
     @app.get("/_preview/narrow", response_class=HTMLResponse)
@@ -147,13 +145,13 @@ def main() -> None:
         return (
             '<!doctype html><html><head><meta name="viewport" '
             'content="width=device-width,initial-scale=1"></head>'
-            '<body style="margin:0;background:#100e10">'
+            '<body style="margin:0;background:#0b1114">'
             f'<iframe title="AXIOM narrow viewport" src="{source}" '
             f'style="width:{width}px;max-width:100%;height:640px;border:0"></iframe>'
             "</body></html>"
         )
 
-    # The fixture-only viewport route must precede Gradio's root mount.
+    # Keep the fixture-only viewport route registered ahead of static routes.
     app.router.routes.insert(0, app.router.routes.pop())
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 

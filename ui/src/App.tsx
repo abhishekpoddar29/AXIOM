@@ -1,13 +1,26 @@
 import {
-  Activity, FolderPlus, Menu, MessageSquare, MoreHorizontal, Plus, Terminal, Trash2, X,
+  Activity,
+  Brain,
+  Cpu,
+  FolderPlus,
+  Menu,
+  MessageSquare,
+  MoreHorizontal,
+  Plus,
+  Search,
+  Terminal,
+  Trash2,
+  X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, chatPath, errorMessage, projectPath, request, send } from "./api";
-import type { Chat, FolderChoice, Project, Run, Workspace } from "./api";
+import type { AttachmentDraft, Chat, FolderChoice, Project, Run, Workspace } from "./api";
 import { Composer } from "./Composer";
 import { Conversation, elapsed } from "./Conversation";
 import { FolderField } from "./FolderField";
+import { MemoryDrawer } from "./MemoryDrawer";
 import { SandboxDrawer } from "./SandboxDrawer";
+import { SystemDrawer } from "./SystemDrawer";
 import { useChatStream } from "./useChatStream";
 import { WorkspaceAccess } from "./WorkspaceAccess";
 
@@ -15,10 +28,16 @@ const readChat = () => new URL(window.location.href).searchParams.get("chat");
 const wideLayout = () => window.matchMedia("(min-width: 761px)").matches;
 const idleChats: Chat[] = [];
 const statuses: Record<string, string> = {
-  queued: "Queued", running: "Working", stopping: "Stopping", completed: "Worked",
+  queued: "Queued", running: "Working", stopping: "Stopping", completed: "Ready",
   paused: "Awaiting review", interrupted: "Interrupted", cancelled: "Stopped", failed: "Failed",
 };
 type DeleteTarget = { kind: "chat"; item: Chat } | { kind: "project"; item: Project };
+type InspectorTab = null | "activity" | "memory" | "sandbox" | "system";
+
+function formatCompactTokens(total: number | undefined) {
+  if (!total) return null;
+  return total >= 1000 ? `${(total / 1000).toFixed(1)}k tok` : `${total} tok`;
+}
 
 export function App() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
@@ -26,28 +45,34 @@ export function App() {
   const [projectId, setProjectId] = useState<string | null>(null);
   const [chatId, setChatId] = useState(readChat);
   const [chatList, setChatList] = useState<{ projectId: string | null; chats: Chat[] } | null>(null);
+  const [chatFilter, setChatFilter] = useState("");
   const [listVersion, setListVersion] = useState(0);
   const [sidebar, setSidebar] = useState(wideLayout);
-  const [activity, setActivity] = useState(false);
-  const [sandboxOpen, setSandboxOpen] = useState(false);
+  const [inspector, setInspector] = useState<InspectorTab>(null);
   const [creation, setCreation] = useState<"project" | "chat" | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [chatMenu, setChatMenu] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [model, setModel] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [attachmentsByChat, setAttachmentsByChat] = useState<Record<string, AttachmentDraft[]>>({});
   const [windowsTasks, setWindowsTasks] = useState<Record<string, boolean>>({});
   const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
+  const searchRef = useRef<HTMLInputElement>(null);
   const currentChat = useRef(chatId);
   const currentProject = useRef(projectId);
   const pending = useRef(new Set<string>());
   const submissions = useRef(new Map<string, {
-    text: string; model: string; windowsTask: boolean; id: string;
+    text: string; model: string; windowsTask: boolean; attachSig: string; id: string;
   }>());
   const runCommands = useRef(new Set<string>());
   const deletingProject = useRef<string | null>(null);
   const removedProjects = useRef(new Set<string>());
   const removedChats = useRef(new Set<string>());
+
+  const toggleInspector = useCallback((tab: Exclude<InspectorTab, null>) => {
+    setInspector((current) => (current === tab ? null : tab));
+  }, []);
 
   const openChat = useCallback((id: string | null, replace = false) => {
     if (currentChat.current === id) return;
@@ -67,8 +92,13 @@ export function App() {
       removedChats.current.add(id);
       submissions.current.delete(id);
     }
-    setDrafts((drafts) => {
-      const remaining = { ...drafts };
+    setDrafts((current) => {
+      const remaining = { ...current };
+      for (const id of ids) delete remaining[id];
+      return remaining;
+    });
+    setAttachmentsByChat((current) => {
+      const remaining = { ...current };
       for (const id of ids) delete remaining[id];
       return remaining;
     });
@@ -115,10 +145,25 @@ export function App() {
   const currentRunId = active ?? snapshot?.resume_run_id;
   const currentRun = snapshot?.runs.find((run) => run.id === currentRunId);
   const queued = snapshot?.runs.filter((run) => run.status === "queued").length ?? 0;
+  const totalTokensLabel = formatCompactTokens(snapshot?.usage?.total_tokens);
   const status = session?.live?.work_trace.label
     ?? currentRun?.work_trace.label
     ?? statuses[snapshot?.status ?? ""]
-    ?? (chatId && !session?.connected ? "Connecting" : "Ready");
+    ?? (chatId && !session?.connected ? "Reconnecting…" : "Ready");
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && inspector !== null && !deleteTarget) {
+        setInspector(null);
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSidebar(true);
+        window.setTimeout(() => searchRef.current?.focus(), 30);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [inspector, deleteTarget]);
 
   useEffect(() => {
     const onHistory = () => {
@@ -138,7 +183,7 @@ export function App() {
         if (controller.signal.aborted) return;
         setWorkspace({
           ...result,
-          projects: result.projects.filter((project) => !removedProjects.current.has(project.id)),
+          projects: result.projects.filter((item) => !removedProjects.current.has(item.id)),
         });
         setModel((current) => result.models.some((item) => item.key === current) ? current : result.default_model);
       })
@@ -167,8 +212,6 @@ export function App() {
       .catch((reason: unknown) => {
         if (controller.signal.aborted || currentProject.current !== projectId) return;
         if (projectId && reason instanceof ApiError && reason.status === 404) {
-          // A local deletion may fence the project before its purge is acknowledged.
-          // Leave the confirmation open so cleanup errors can be retried.
           if (deletingProject.current !== projectId) {
             forgetProject(projectId);
             setWorkspaceVersion((version) => version + 1);
@@ -237,11 +280,19 @@ export function App() {
     if (!id || pending.current.has(id) || !model) return;
     const draft = drafts[id] ?? "";
     const text = draft.trim();
-    if (!text) return;
+    const pendingAttachments = attachmentsByChat[id] ?? [];
+    if (!text && !pendingAttachments.length) return;
     const windowsTask = !!workspace?.windows_tasks && !!windowsTasks[id];
+    const attachSig = pendingAttachments.map((a) => `${a.id}:${a.bytes}`).join(",");
     let attempt = submissions.current.get(id);
-    if (!attempt || attempt.text !== text || attempt.model !== model || attempt.windowsTask !== windowsTask) {
-      attempt = { text, model, windowsTask, id: crypto.randomUUID() };
+    if (
+      !attempt
+      || attempt.text !== text
+      || attempt.model !== model
+      || attempt.windowsTask !== windowsTask
+      || attempt.attachSig !== attachSig
+    ) {
+      attempt = { text, model, windowsTask, attachSig, id: crypto.randomUUID() };
       submissions.current.set(id, attempt);
     }
     pending.current.add(id);
@@ -249,10 +300,20 @@ export function App() {
     setError("");
     try {
       await send(`${chatPath(id)}/messages`, {
-        text, model_key: model, submission_id: attempt.id, windows_task: windowsTask,
+        text,
+        model_key: model,
+        submission_id: attempt.id,
+        windows_task: windowsTask,
+        attachments: pendingAttachments.map((item) => ({
+          name: item.name,
+          kind: item.kind,
+          mime_type: item.mime_type,
+          ...(item.kind === "image" ? { data_b64: item.data_b64 } : { content: item.content }),
+        })),
       });
       submissions.current.delete(id);
       setDrafts((current) => current[id] === draft ? { ...current, [id]: "" } : current);
+      setAttachmentsByChat((current) => ({ ...current, [id]: [] }));
     } catch (reason) {
       if (currentChat.current === id) setError(errorMessage(reason));
     } finally {
@@ -275,23 +336,29 @@ export function App() {
     }
   }
 
-  const chats = chatList && chatList.projectId === projectId ? chatList.chats : idleChats;
+  const allChats = chatList && chatList.projectId === projectId ? chatList.chats : idleChats;
+  const chats = useMemo(() => {
+    const q = chatFilter.trim().toLowerCase();
+    return q ? allChats.filter((chat) => chat.title.toLowerCase().includes(q)) : allChats;
+  }, [allChats, chatFilter]);
+
   return (
     <div className="app-shell">
       {sidebar && (
         <>
           <button className="nav-backdrop" aria-label="Close sidebar" onClick={() => setSidebar(false)} />
-          <aside className="project-sidebar" aria-label="Projects and chats">
+          <aside className="project-sidebar liquid-glass" aria-label="Projects and chats">
             <header className="brand-lockup">
-              <img src="/assets/axiom.svg" alt="" width="34" height="34" />
-              <div><strong>AXIOM</strong><small>AGENT WORKSPACE</small></div>
+              <img className="brand-logo" src="/assets/axiom.svg?v=2" alt="AXIOM" width="34" height="34" />
+              <div><strong>AXIOM</strong><small>IDE WORKSPACE</small></div>
               <button className="icon-button" aria-label="Hide sidebar" onClick={() => setSidebar(false)}>
-                <X size={17} />
+                <X size={16} />
               </button>
             </header>
+
             <div className="project-selector">
               <div className="project-selector-heading">
-                <label htmlFor="project">Project</label>
+                <label htmlFor="project">PROJECT</label>
                 {project && (
                   <button
                     type="button"
@@ -300,7 +367,9 @@ export function App() {
                       deletingProject.current = project.id;
                       setDeleteTarget({ kind: "project", item: project });
                     }}
-                  ><Trash2 size={13} /> Delete project</button>
+                  >
+                    <Trash2 size={12} /> Delete
+                  </button>
                 )}
               </div>
               <div>
@@ -311,7 +380,9 @@ export function App() {
                   onChange={(event) => chooseProject(event.target.value || null)}
                 >
                   <option value="">Personal chats</option>
-                  {workspace?.projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  {workspace?.projects.map((item) => (
+                    <option key={item.id} value={item.id}>{item.name}</option>
+                  ))}
                 </select>
                 <button
                   type="button"
@@ -321,10 +392,11 @@ export function App() {
                   disabled={!workspace}
                   onClick={() => setCreation(creation === "project" ? null : "project")}
                 >
-                  <FolderPlus size={17} />
+                  <FolderPlus size={16} />
                 </button>
               </div>
             </div>
+
             {creation === "project" && (
               <NameForm
                 key="project"
@@ -334,6 +406,7 @@ export function App() {
                 onCancel={() => setCreation(null)}
               />
             )}
+
             {projectId && workspace && (
               <WorkspaceAccess
                 key={projectId}
@@ -342,6 +415,7 @@ export function App() {
                 snapshotBinding={snapshot?.chat.project_id === projectId ? snapshot.project_binding : undefined}
               />
             )}
+
             <div className="chat-list-heading">
               <span>CONVERSATIONS</span>
               <button
@@ -351,9 +425,29 @@ export function App() {
                 title="New chat"
                 disabled={!workspace}
                 onClick={() => setCreation(creation === "chat" ? null : "chat")}
-              ><Plus size={17} /></button>
+              >
+                <Plus size={16} />
+              </button>
             </div>
-            {creation === "chat" && <NameForm key="chat" label="Chat title" onCreate={create} onCancel={() => setCreation(null)} />}
+
+            {creation === "chat" && (
+              <NameForm key="chat" label="Chat title" onCreate={create} onCancel={() => setCreation(null)} />
+            )}
+
+            {allChats.length > 3 && (
+              <div className="search-field sidebar-search">
+                <Search size={13} />
+                <input
+                  ref={searchRef}
+                  type="search"
+                  value={chatFilter}
+                  placeholder="Filter chats (Ctrl+K)"
+                  aria-label="Filter conversations"
+                  onChange={(event) => setChatFilter(event.target.value)}
+                />
+              </div>
+            )}
+
             <nav className="chat-list" aria-label="Conversations">
               {chats.map((chat) => (
                 <div className={`chat-row ${chat.id === chatId ? "selected" : ""}`} key={chat.id}>
@@ -363,87 +457,146 @@ export function App() {
                     aria-current={chat.id === chatId ? "page" : undefined}
                     title={chat.title}
                     onClick={() => { openChat(chat.id); if (!wideLayout()) setSidebar(false); }}
-                  ><MessageSquare size={14} /><span>{chat.title}</span></button>
+                  >
+                    <MessageSquare size={13} />
+                    <span>{chat.title}</span>
+                  </button>
                   <button
                     type="button"
                     className="icon-button chat-options"
                     aria-label={`Options for ${chat.title}`}
                     aria-expanded={chatMenu === chat.id}
                     onClick={() => setChatMenu(chatMenu === chat.id ? null : chat.id)}
-                  ><MoreHorizontal size={16} /></button>
+                  >
+                    <MoreHorizontal size={15} />
+                  </button>
                   {chatMenu === chat.id && (
                     <button
                       type="button"
                       className="chat-delete"
                       onClick={() => { setDeleteTarget({ kind: "chat", item: chat }); setChatMenu(null); }}
-                    ><Trash2 size={14} /> Delete chat</button>
+                    >
+                      <Trash2 size={13} /> Delete chat
+                    </button>
                   )}
                 </div>
               ))}
-              {!chats.length && <p className="sidebar-empty">No conversations yet.</p>}
+              {!chats.length && (
+                <p className="sidebar-empty">
+                  {chatFilter ? "No matching conversations." : "No conversations yet."}
+                </p>
+              )}
             </nav>
+
+            <footer className="sidebar-footer">
+              <button
+                type="button"
+                className={`sidebar-status-btn ${inspector === "system" ? "is-active" : ""}`}
+                onClick={() => toggleInspector("system")}
+              >
+                <Cpu size={13} />
+                <span>System & Diagnostics</span>
+                <span className="status-dot is-ok" />
+              </button>
+            </footer>
           </aside>
         </>
       )}
+
       <main className="workspace-main">
-        <header className="deck-heading">
+        <header className="deck-heading liquid-glass">
           {!sidebar && (
             <button type="button" className="icon-button" aria-label="Show sidebar" onClick={() => setSidebar(true)}>
-              <Menu size={18} />
+              <Menu size={17} />
             </button>
           )}
           <div className="heading-title">
+            <span className="heading-scope">{project?.name ?? "Personal"}</span>
+            <span className="heading-sep">/</span>
             <h1>{snapshot?.chat.title ?? "Workspace"}</h1>
-            <span>{project?.name ?? "Personal chats"}</span>
           </div>
-          {chatId && (
-            <span className={`connection-pill ${session?.connected ? "is-online" : ""}`}>
-              {session?.connected ? "Local / online" : "Connecting"}
+
+          {totalTokensLabel && (
+            <span className="telemetry-chip header-tokens" title="Total conversation tokens">
+              {totalTokensLabel}
             </span>
           )}
-          {chatId && showSandboxButton && (
+
+          {chatId && (
+            <span className={`connection-pill ${session?.connected ? "is-online" : "is-reconnecting"}`}>
+              {session?.connected ? "LINKED" : "RECONNECTING"}
+            </span>
+          )}
+
+          <div className="inspector-rail" role="toolbar" aria-label="Workspace inspectors">
+            {chatId && showSandboxButton && (
+              <button
+                type="button"
+                className={`rail-btn sandbox-toggle ${inspector === "sandbox" ? "is-active" : ""} ${sandbox?.streaming ? "is-streaming" : sandbox?.active ? "is-live" : ""}`}
+                aria-label={inspector === "sandbox" ? "Close sandbox inspector" : "Open sandbox inspector"}
+                aria-pressed={inspector === "sandbox"}
+                title={sandbox?.streaming ? `Sandbox live: ${sandbox.stage}` : "Live Sandbox Inspector"}
+                onClick={() => toggleInspector("sandbox")}
+              >
+                <Terminal size={13} />
+                <span>{sandbox?.streaming ? "Sandbox · Live" : "Sandbox"}</span>
+              </button>
+            )}
+
+            {projectId && (
+              <button
+                type="button"
+                className={`rail-btn ${inspector === "memory" ? "is-active" : ""}`}
+                aria-label={inspector === "memory" ? "Close project memory" : "Open project memory"}
+                aria-pressed={inspector === "memory"}
+                title="Project Knowledge (LangMem)"
+                onClick={() => toggleInspector("memory")}
+              >
+                <Brain size={13} />
+                <span>Memory</span>
+                {snapshot?.memory_status && snapshot.memory_status.record_count > 0 && (
+                  <small className="rail-count">{snapshot.memory_status.record_count}</small>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
-              className={`sandbox-toggle ${sandbox?.streaming ? "is-streaming" : sandbox?.active ? "is-live" : ""}`}
-              aria-label={sandboxOpen ? "Close sandbox inspector" : "Open sandbox inspector"}
-              aria-pressed={sandboxOpen}
-              title={
-                sandbox?.streaming
-                  ? `Sandbox live: ${sandbox.stage}`
-                  : "Live Sandbox Inspector"
-              }
-              onClick={() => {
-                setSandboxOpen((open) => {
-                  const next = !open;
-                  if (next) setActivity(false);
-                  return next;
-                });
-              }}
+              className={`rail-btn ${inspector === "activity" ? "is-active" : ""}`}
+              aria-label={inspector === "activity" ? "Close activity" : "Show activity"}
+              aria-pressed={inspector === "activity"}
+              title="Run Activity"
+              onClick={() => toggleInspector("activity")}
             >
-              <Terminal size={14} />
-              <span>{sandbox?.streaming ? "Sandbox · Live" : "Sandbox"}</span>
+              <Activity size={13} />
+              <span>Activity</span>
             </button>
-          )}
-          <button
-            type="button"
-            className="icon-button"
-            aria-label={activity ? "Close activity" : "Show activity"}
-            aria-pressed={activity}
-            title="Activity"
-            onClick={() => {
-              setActivity((open) => {
-                const next = !open;
-                if (next) setSandboxOpen(false);
-                return next;
-              });
-            }}
-          ><Activity size={17} /></button>
+
+            <button
+              type="button"
+              className={`icon-button rail-icon ${inspector === "system" ? "is-active" : ""}`}
+              aria-label={inspector === "system" ? "Close system status" : "System status"}
+              aria-pressed={inspector === "system"}
+              title="System Health & Capabilities"
+              onClick={() => toggleInspector("system")}
+            >
+              <Cpu size={15} />
+            </button>
+          </div>
         </header>
+
         <div className="conversation-deck">
-          <Conversation key={chatId ?? "empty"} snapshot={snapshot} live={session?.live ?? null} opening={!!chatId && !snapshot} />
+          <Conversation
+            key={chatId ?? "empty"}
+            snapshot={snapshot}
+            live={session?.live ?? null}
+            sandbox={sandbox}
+            opening={!!chatId && !snapshot}
+          />
           {chatId && (
             <Composer
               draft={drafts[chatId] ?? ""}
+              attachments={attachmentsByChat[chatId] ?? []}
               models={workspace?.models ?? []}
               model={model}
               sending={sending.has(chatId)}
@@ -453,6 +606,7 @@ export function App() {
               windowsTask={workspace?.windows_tasks ? !!windowsTasks[chatId] : undefined}
               status={queued ? `${status} · ${queued} queued` : status}
               onDraft={(draft) => setDrafts((current) => ({ ...current, [chatId]: draft }))}
+              onAttachments={(next) => setAttachmentsByChat((current) => ({ ...current, [chatId]: next }))}
               onModel={setModel}
               onWindowsTask={(enabled) => setWindowsTasks((tasks) => ({ ...tasks, [chatId]: enabled }))}
               onSend={() => void submit()}
@@ -462,12 +616,31 @@ export function App() {
           )}
         </div>
       </main>
-      {sandboxOpen && <SandboxDrawer sandbox={sandbox} onClose={() => setSandboxOpen(false)} />}
-      {activity && <ActivityPanel runs={snapshot?.runs ?? []} onClose={() => setActivity(false)} />}
+
+      {inspector === "sandbox" && (
+        <SandboxDrawer sandbox={sandbox} onClose={() => setInspector(null)} />
+      )}
+      {inspector === "memory" && (
+        <MemoryDrawer
+          projectId={projectId}
+          projectName={project?.name}
+          chatId={chatId}
+          onClose={() => setInspector(null)}
+        />
+      )}
+      {inspector === "activity" && (
+        <ActivityPanel runs={snapshot?.runs ?? []} onClose={() => setInspector(null)} />
+      )}
+      {inspector === "system" && (
+        <SystemDrawer onClose={() => setInspector(null)} />
+      )}
+
       {error && (
         <div className="notice-banner" role="alert">
           <span>{error}</span>
-          <button type="button" className="icon-button" aria-label="Dismiss notice" onClick={() => setError("")}><X size={16} /></button>
+          <button type="button" className="icon-button" aria-label="Dismiss notice" onClick={() => setError("")}>
+            <X size={15} />
+          </button>
         </div>
       )}
       {deleteTarget && (
@@ -495,15 +668,18 @@ function NameForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   return (
-    <form className="name-form" onSubmit={async (event) => {
-      event.preventDefault();
-      if (busy || picking || !value.trim()) return;
-      setBusy(true);
-      setError("");
-      try { await onCreate(value.trim(), folder); }
-      catch (reason) { setError(errorMessage(reason)); }
-      finally { setBusy(false); }
-    }}>
+    <form
+      className="name-form"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (busy || picking || !value.trim()) return;
+        setBusy(true);
+        setError("");
+        try { await onCreate(value.trim(), folder); }
+        catch (reason) { setError(errorMessage(reason)); }
+        finally { setBusy(false); }
+      }}
+    >
       <label>{label}<input autoFocus value={value} onChange={(event) => setValue(event.target.value)} required /></label>
       {allowFolder && (
         <FolderField
@@ -528,24 +704,39 @@ function NameForm({
 
 function ActivityPanel({ runs, onClose }: { runs: Run[]; onClose: () => void }) {
   return (
-    <aside className="activity-panel" aria-label="Activity">
-      <header><h2>Activity</h2><button className="icon-button" aria-label="Close activity" onClick={onClose}><X size={17} /></button></header>
-      {!runs.length && <p className="muted">Run activity appears here.</p>}
-      {[...runs].reverse().map((run) => (
-        <details key={run.id} className="activity-item">
-          <summary>{run.model_label} · {run.work_trace.label}</summary>
-          <dl>
-            <dt>Duration</dt><dd>
-              {run.work_trace.started_at || (run.work_trace.elapsed_ms ?? 0) > 0
-                ? elapsed(run.work_trace.elapsed_ms)
-                : "Unrecorded"}
-            </dd>
-            <dt>Tokens</dt><dd>{run.usage.total_tokens ?? "Pending"}</dd>
-            <dt>File effects</dt><dd>{run.outcome.workspace_effects?.length ?? 0}</dd>
-          </dl>
-          {run.outcome.message && <p>{run.outcome.message}</p>}
-        </details>
-      ))}
+    <aside className="inspector-drawer activity-panel" aria-label="Activity">
+      <header className="inspector-header">
+        <div className="inspector-title">
+          <Activity size={15} />
+          <h2>Run Activity</h2>
+        </div>
+        <button className="icon-button" aria-label="Close activity" onClick={onClose}>
+          <X size={16} />
+        </button>
+      </header>
+      <div className="inspector-body">
+        {!runs.length && <p className="muted">Run activity appears here.</p>}
+        {[...runs].reverse().map((run) => (
+          <details key={run.id} className="activity-item">
+            <summary>
+              <span>{run.model_label}</span>
+              <small>{run.work_trace.label}</small>
+            </summary>
+            <dl>
+              <dt>Status</dt><dd>{run.status}</dd>
+              <dt>Duration</dt><dd>
+                {run.work_trace.started_at || (run.work_trace.elapsed_ms ?? 0) > 0
+                  ? elapsed(run.work_trace.elapsed_ms)
+                  : "Unrecorded"}
+              </dd>
+              <dt>Tokens</dt><dd>{run.usage.total_tokens ?? "Pending"}</dd>
+              <dt>Attachments</dt><dd>{run.attachments?.length ?? 0}</dd>
+              <dt>File effects</dt><dd>{run.outcome.workspace_effects?.length ?? 0}</dd>
+            </dl>
+            {run.outcome.message && <p>{run.outcome.message}</p>}
+          </details>
+        ))}
+      </div>
     </aside>
   );
 }
@@ -581,20 +772,22 @@ function DeleteDialog({
           : "This removes the conversation and its run history. Saved project files belong to the project."}
       </p>
       {error && <p className="field-error" role="alert">{error}</p>}
-      <form onSubmit={async (event) => {
-        event.preventDefault();
-        if (busy) return;
-        setBusy(true);
-        setError("");
-        try {
-          const path = target.kind === "project" ? projectPath(target.item.id) : chatPath(target.item.id);
-          await request(path, { method: "DELETE" });
-          onDeleted();
-        } catch (reason) {
-          setError(errorMessage(reason));
-          setBusy(false);
-        }
-      }}>
+      <form
+        onSubmit={async (event) => {
+          event.preventDefault();
+          if (busy) return;
+          setBusy(true);
+          setError("");
+          try {
+            const path = target.kind === "project" ? projectPath(target.item.id) : chatPath(target.item.id);
+            await request(path, { method: "DELETE" });
+            onDeleted();
+          } catch (reason) {
+            setError(errorMessage(reason));
+            setBusy(false);
+          }
+        }}
+      >
         <button type="button" autoFocus disabled={busy} onClick={onClose}>Cancel</button>
         <button type="submit" className="button-danger" disabled={busy}>
           {busy ? "Deleting…" : `Delete ${target.kind}`}

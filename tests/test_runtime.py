@@ -137,10 +137,18 @@ class ControlledModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        text = next(
+        raw_content = next(
             message.content for message in reversed(messages) if isinstance(message, HumanMessage)
         )
-        assert isinstance(text, str)
+        if isinstance(raw_content, list):
+            text = "\n".join(
+                block["text"]
+                for block in raw_content
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+            )
+        else:
+            assert isinstance(raw_content, str)
+            text = raw_content
         call = Call(self.model_key, text, list(messages))
         self.driver.calls.append(call)
         self.driver.active += 1
