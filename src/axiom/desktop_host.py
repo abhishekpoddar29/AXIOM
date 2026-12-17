@@ -105,7 +105,7 @@ class AxiomSupervisor:
         return True
 
     def stop(self, timeout: float = 8.0) -> bool:
-        """Gracefully stop the managed AXIOM process so SQLite checkpoints flush cleanly."""
+        """Gracefully stop the managed AXIOM process tree so SQLite checkpoints flush cleanly."""
         proc = self._proc
         if proc is None:
             return False
@@ -117,12 +117,37 @@ class AxiomSupervisor:
                     proc.terminate()
                 proc.wait(timeout=timeout)
             except (OSError, subprocess.TimeoutExpired):
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3.0)
+                if os.name == "nt":
+                    # On Windows with uv, .venv\Scripts\python.exe is a shim that spawns a
+                    # child python.exe. Kill the entire process tree so port 7860 never leaks.
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                else:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+        elif os.name == "nt":
+            # Ensure no shim grandchild survives even if the launcher exited first.
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
         self._proc = None
         return True
 

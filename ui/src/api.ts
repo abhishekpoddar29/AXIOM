@@ -198,10 +198,12 @@ export type MemoryStatus = {
   updated_at?: string | null;
 };
 export type MemoryItem = {
-  record_id: string;
+  id?: string;
+  record_id?: string;
   kind: string;
   status: string;
-  summary: string;
+  content?: string;
+  summary?: string;
   detail?: string;
   source_ids: string[];
   supersedes?: string | null;

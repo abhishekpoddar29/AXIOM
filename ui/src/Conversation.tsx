@@ -2,7 +2,9 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  FileCheck2,
   FileCode2,
+  Images,
   ShieldCheck,
   Terminal,
 } from "lucide-react";
@@ -19,6 +21,7 @@ import type {
   Run,
   RunAttachment,
   SandboxState,
+  Screenshot,
   Snapshot,
   WorkTrace,
 } from "./api";
@@ -204,25 +207,112 @@ function ExecutionTrace({
   );
 }
 
-export function FileEffects({ effects }: { effects: Effect[] }) {
+function ScreenshotsPanel({
+  chatId,
+  runId,
+  screenshots,
+}: {
+  chatId: string;
+  runId: string;
+  screenshots: Screenshot[];
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (!screenshots.length) return null;
+  const count = screenshots.length;
   return (
-    <ul className="file-effects">
-      {effects.map((effect) => (
-        <li key={effect.operation_id}>
-          <strong>{effect.status}</strong>
-          <code>{effect.path}</code>
-          {effect.receipt.reference_revision != null && (
-            <span>Ref rev {effect.receipt.reference_revision}</span>
-          )}
-          {effect.receipt.digest && <small>SHA-256 {effect.receipt.digest.slice(0, 16)}</small>}
-          {(effect.receipt.binding_error || effect.receipt.error) && (
-            <small className="field-error">
-              {effect.receipt.binding_error ?? effect.receipt.error}
-            </small>
-          )}
-        </li>
-      ))}
-    </ul>
+    <details
+      className="turn-drawer liquid-glass"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="turn-drawer-summary">
+        <Images className="turn-drawer-icon" size={14} />
+        <span className="turn-drawer-label">
+          Preview screenshots · {count} {count === 1 ? "image" : "images"}
+        </span>
+        <ChevronDown className="trace-chevron" size={14} />
+      </summary>
+      {expanded && (
+        <div className="turn-drawer-body">
+          <div className="screenshot-grid">
+            {screenshots.map((artifact) => {
+              const url = screenshotPath(chatId, runId, artifact.id);
+              const rawName = "window_title" in artifact ? artifact.window_title : artifact.page_url;
+              const shortName = rawName.split("/").pop() || rawName;
+              const label = "window_title" in artifact
+                ? `Windows · ${shortName}`
+                : shortName;
+              return (
+                <figure className="browser-screenshot-tile" key={artifact.id}>
+                  <a
+                    href={url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={`Open full-size ${rawName}`}
+                    title={rawName}
+                  >
+                    <img src={url} alt={label} loading="lazy" decoding="async" />
+                  </a>
+                  <figcaption title={rawName}>{label}</figcaption>
+                </figure>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </details>
+  );
+}
+
+export function FileEffects({ effects }: { effects: Effect[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!effects.length) return null;
+  const failed = effects.filter(
+    (e) => e.status === "failed" || e.status === "unknown" || e.receipt.binding_error || e.receipt.error,
+  ).length;
+  const verified = effects.length - failed;
+  return (
+    <details
+      className={`turn-drawer liquid-glass ${failed ? "has-errors" : ""}`}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="turn-drawer-summary">
+        <FileCheck2 className={`turn-drawer-icon ${failed ? "is-warn-text" : "is-ok-text"}`} size={14} />
+        <span className="turn-drawer-label">
+          File changes · {effects.length} {effects.length === 1 ? "file" : "files"}
+          {verified > 0 && ` · ${verified} verified`}
+          {failed > 0 && ` · ${failed} need attention`}
+        </span>
+        <ChevronDown className="trace-chevron" size={14} />
+      </summary>
+      {expanded && (
+        <div className="turn-drawer-body">
+          <ul className="file-effects">
+            {effects.map((effect) => (
+              <li
+                key={effect.operation_id}
+                className={
+                  effect.status === "failed" || effect.receipt.binding_error || effect.receipt.error
+                    ? "is-err"
+                    : ""
+                }
+              >
+                <strong>{effect.status}</strong>
+                <code>{effect.path}</code>
+                {effect.receipt.reference_revision != null && (
+                  <span>Ref rev {effect.receipt.reference_revision}</span>
+                )}
+                {effect.receipt.digest && <small>SHA-256 {effect.receipt.digest.slice(0, 16)}</small>}
+                {(effect.receipt.binding_error || effect.receipt.error) && (
+                  <small className="field-error">
+                    {effect.receipt.binding_error ?? effect.receipt.error}
+                  </small>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </details>
   );
 }
 
@@ -397,20 +487,9 @@ const Turn = memo(function Turn({
         <ChatMessage key={message.source_id ?? index} chatId={chatId} message={message} />
       ))}
       {live?.text && <ChatMessage chatId={chatId} message={{ role: "assistant", content: live.text }} />}
-      {run.screenshots?.map((artifact) => {
-        const url = screenshotPath(chatId, run.id, artifact.id);
-        const label = "window_title" in artifact
-          ? `Windows screenshot · ${artifact.window_title}`
-          : `Browser screenshot · ${artifact.page_url}`;
-        return (
-          <figure className="browser-screenshot liquid-glass" key={artifact.id}>
-            <a href={url} target="_blank" rel="noreferrer" aria-label={`Open full-size ${label}`}>
-              <img src={url} alt={label} loading="lazy" decoding="async" />
-            </a>
-            <figcaption>{label}</figcaption>
-          </figure>
-        );
-      })}
+      {!!run.screenshots?.length && (
+        <ScreenshotsPanel chatId={chatId} runId={run.id} screenshots={run.screenshots} />
+      )}
       {review && <ReviewCard key={review.review_token} chatId={chatId} review={review} />}
       {run.outcome.message && ["failed", "interrupted", "cancelled"].includes(run.status) && (
         <div className="run-error">

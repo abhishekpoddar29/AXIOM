@@ -110,6 +110,8 @@ async def _command[T](operation: Awaitable[T]) -> T:
         raise HTTPException(503, "AXIOM could not update its records. Retry the same operation.") from None
     except OSError:
         raise HTTPException(503, "A required workspace or data file is unavailable.") from None
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc) or "AXIOM runtime could not complete the request.") from None
 
 
 def _pick(row: dict, *keys: str) -> dict:

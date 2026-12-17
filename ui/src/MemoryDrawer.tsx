@@ -156,13 +156,16 @@ export function MemoryDrawer({
             </div>
           ) : (
             <ul className="memory-list">
-              {(data?.items ?? []).map((item: MemoryItem) => (
-                <li key={item.record_id} className="memory-card">
+              {(data?.items ?? []).map((item: MemoryItem, index: number) => {
+                const key = item.id ?? item.record_id ?? `${item.kind}-${index}`;
+                const body = item.content ?? item.summary ?? "";
+                return (
+                <li key={key} className="memory-card">
                   <div className="memory-card-head">
                     <span className="memory-kind">{item.kind}</span>
                     <span className={`status-pill ${statusClass(item.status)}`}>{item.status}</span>
                   </div>
-                  <p className="memory-summary">{item.summary}</p>
+                  <p className="memory-summary">{body}</p>
                   {item.detail && <p className="memory-detail">{item.detail}</p>}
                   {!!item.source_ids?.length && (
                     <div className="memory-sources">
@@ -187,7 +190,8 @@ export function MemoryDrawer({
                     </div>
                   )}
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
         </div>
