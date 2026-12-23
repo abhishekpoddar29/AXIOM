@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>HeavenPaw Adoption Preview</title>
+  <style>
+    :root { font: 16px/1.5 Inter, system-ui, sans-serif; color: #183b31; background: #edf3e9; }
+    main { max-width: 46rem; margin: 4rem auto; padding: 0 1.25rem; }
+    h1 { font-size: clamp(2rem, 6vw, 3.75rem); line-height: 1.1; margin: 0; }
+    label { display: block; font-weight: 650; margin-top: 2rem; }
+    select { font: inherit; padding: .5rem; color: inherit; background: white; border: 1px solid #557064; }
+    .dogs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; margin-top: 1rem; }
+    article { background: #fffdf7; border: 1px solid #b6c9b9; border-radius: 1rem; padding: 1.25rem; }
+    article h2 { margin: 0; }
+    button, input { font: inherit; padding: .5rem; color: inherit; background: white; border: 1px solid #557064; }
+    button { cursor: pointer; font-weight: 650; }
+    form, dialog { background: #fffdf7; border: 1px solid #b6c9b9; border-radius: 1rem; padding: 1.25rem; }
+    form { margin-top: 2rem; }
+    form label { margin-top: .75rem; }
+    input { width: min(100%, 24rem); box-sizing: border-box; }
+    form button { margin-top: 1rem; }
+    dialog::backdrop { background: #183b3177; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>HeavenPaw Adoption Preview</h1>
+    <p>Meet two dogs available for adoption in this test fixture.</p>
+    <label for="age">Filter by age</label>
+    <select id="age">
+      <option value="all">All dogs</option>
+      <option value="adult">Adults</option>
+      <option value="puppy">Puppies</option>
+    </select>
+    <section class="dogs" aria-label="Available dogs">
+      <article data-age="adult">
+        <h2>Maple</h2>
+        <p>Adult · 4 years old</p>
+        <button type="button" data-dog="Maple">Maple details</button>
+      </article>
+      <article data-age="puppy">
+        <h2>Pippin</h2>
+        <p>Puppy · 6 months old</p>
+        <button type="button" data-dog="Pippin">Pippin details</button>
+      </article>
+    </section>
+    <dialog aria-labelledby="dog-title">
+      <h2 id="dog-title"></h2>
+      <p id="dog-description"></p>
+      <button type="button" id="close-details">Close details</button>
+    </dialog>
+    <form aria-labelledby="form-title">
+      <h2 id="form-title">Demo adoption request</h2>
+      <label for="demo-name">Demo name</label>
+      <input id="demo-name" name="demo-name" required maxlength="60" autocomplete="off">
+      <label for="demo-email">Demo email</label>
+      <input id="demo-email" name="demo-email" type="email" required maxlength="61" autocomplete="off">
+      <p id="draft">Demo draft: empty | empty</p>
+      <p id="count" aria-live="polite">Demo submissions: loading</p>
+      <button id="submit" type="submit" disabled>Submit demo request</button>
+      <p id="status" role="status"></p>
+    </form>
+    <p id="session"></p>
+    <p id="document"></p>
+  </main>
+  <script>
+    const age = document.querySelector('#age');
+    age.addEventListener('change', () => {
+      for (const dog of document.querySelectorAll('[data-age]')) {
+        dog.hidden = age.value !== 'all' && dog.dataset.age !== age.value;
+      }
+    });
+    const details = document.querySelector('dialog');
+    const descriptions = {
+      Maple: 'Maple enjoys quiet walks and naps in the sun.',
+      Pippin: 'Pippin is learning to walk on a lead.'
+    };
+    for (const button of document.querySelectorAll('[data-dog]')) {
+      button.addEventListener('click', () => {
+        document.querySelector('#dog-title').textContent = `${button.dataset.dog} details`;
+        document.querySelector('#dog-description').textContent = descriptions[button.dataset.dog];
+        details.showModal();
+      });
+    }
+    document.querySelector('#close-details').addEventListener('click', () => details.close());
+
+    const hex = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), n => n.toString(16).padStart(2, '0')).join('');
+    const cookie = document.cookie.match(/(?:^|; )axiom_preview_context=([0-9a-f]{16})(?:;|$)/);
+    const marker = cookie?.[1] ?? hex();
+    document.cookie = `axiom_preview_context=${marker}; Path=/; SameSite=Strict`;
+    document.querySelector('#session').textContent = `Browser session marker: ${marker}`;
+    document.querySelector('#document').textContent = `Preview document: ${hex()}`;
+
+    const form = document.querySelector('form');
+    const name = document.querySelector('#demo-name');
+    const email = document.querySelector('#demo-email');
+    const submit = document.querySelector('#submit');
+    const status = document.querySelector('#status');
+    const endpoint = location.pathname.startsWith('/session/') ? `${location.pathname}submissions` : null;
+    let evidence;
+    function showCount(result) {
+      evidence = result;
+      document.querySelector('#count').textContent = `Demo submissions: ${result.count}`;
+    }
+    form.addEventListener('input', () => {
+      document.querySelector('#draft').textContent = `Demo draft: ${name.value || 'empty'} | ${email.value || 'empty'}`;
+    });
+    if (endpoint) {
+      fetch(endpoint).then(response => response.json()).then(result => {
+        showCount(result);
+        submit.disabled = false;
+      }).catch(() => { status.textContent = 'Submission count unavailable'; });
+    } else {
+      showCount({ count: 0 });
+    }
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!endpoint || submit.disabled || !evidence) return;
+      submit.disabled = true;
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: name.value, email: email.value, expected: evidence.count, version: evidence.version })
+        });
+        showCount(await response.json());
+        status.textContent = response.ok ? 'Demo request recorded' : 'Submission count changed. Review again.';
+      } catch {
+        status.textContent = 'Submission result unavailable. Read the current count.';
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    console.error('AXIOM_PREVIEW_FIXTURE: adoption calendar unavailable');
+  </script>
+</body>
+</html>

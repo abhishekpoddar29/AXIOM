@@ -1,0 +1,9 @@
+# Opt in to the scoped Windows MCP profile served on the host.
+services:
+  axiom:
+    environment:
+      AXIOM_WINDOWS_MCP_ENABLED: "true"
+      AXIOM_WINDOWS_MCP_TOKEN: "${AXIOM_WINDOWS_MCP_TOKEN:?Start the AXIOM Windows MCP host first}"
+  axiom-test:
+    environment:
+      AXIOM_WINDOWS_MCP_TOKEN: "${AXIOM_WINDOWS_MCP_TOKEN:?Start the AXIOM Windows MCP host first}"

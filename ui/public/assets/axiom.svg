@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    
+    <linearGradient id="obsidian-bg" x1="32" y1="16" x2="224" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#142028" />
+      <stop offset="45%" stop-color="#0b1114" />
+      <stop offset="100%" stop-color="#070b0d" />
+    </linearGradient>
+
+    
+    <radialGradient id="cyan-ambient" cx="128" cy="132" r="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.18" />
+      <stop offset="65%" stop-color="#0ea5e9" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#0b1114" stop-opacity="0" />
+    </radialGradient>
+
+    
+    <linearGradient id="glass-sheen" x1="140" y1="16" x2="210" y2="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0" />
+    </linearGradient>
+
+    
+    <linearGradient id="rim-stroke" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.65" />
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.25" />
+      <stop offset="100%" stop-color="#64748b" stop-opacity="0.45" />
+    </linearGradient>
+
+    
+    <linearGradient id="mark-stroke" x1="128" y1="64" x2="128" y2="174" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="100%" stop-color="#bae6fd" />
+    </linearGradient>
+
+    
+    <filter id="cyan-glow" x="0" y="0" width="256" height="256" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#38bdf8" flood-opacity="0.55" />
+      <feDropShadow dx="0" dy="2" stdDeviation="10" flood-color="#0284c7" flood-opacity="0.35" />
+    </filter>
+
+    <clipPath id="squircle-clip">
+      <rect x="16" y="16" width="224" height="224" rx="54" />
+    </clipPath>
+  </defs>
+
+  
+  <g clip-path="url(#squircle-clip)">
+    <rect x="16" y="16" width="224" height="224" rx="54" fill="url(#obsidian-bg)" />
+    <rect x="16" y="16" width="224" height="224" rx="54" fill="url(#cyan-ambient)" />
+    
+    <polygon points="116,16 240,16 240,152 158,152" fill="url(#glass-sheen)" />
+  </g>
+
+  
+  <rect x="16" y="16" width="224" height="224" rx="54" stroke="url(#rim-stroke)" stroke-width="2.5" />
+  <rect x="19.5" y="19.5" width="217" height="217" rx="50.5" stroke="#020617" stroke-opacity="0.7" stroke-width="1.5" />
+
+  
+  <g filter="url(#cyan-glow)" stroke="url(#mark-stroke)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round">
+    
+    <path d="M 80 168 L 128 66 L 176 168" />
+    
+    <line x1="66" y1="138" x2="190" y2="138" />
+    
+    <line x1="109" y1="168" x2="147" y2="168" />
+  </g>
+</svg>

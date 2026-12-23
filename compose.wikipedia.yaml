@@ -1,0 +1,90 @@
+# Opt-in access to the English Wikipedia search workflow.
+services:
+  axiom:
+    environment:
+      AXIOM_WIKIPEDIA_ENABLED: "true"
+    networks: [default, wikipedia_browser]
+
+  axiom-test:
+    networks: [default, wikipedia_browser]
+
+  wikipedia-browser:
+    image: mcr.microsoft.com/playwright/mcp:v0.0.85@sha256:91838ad4927e574dcf787dd677e63c924b80f4adba6fe8ce47b92fab4a7841d6
+    user: "1000:1000"
+    entrypoint: [/usr/bin/tini, -s, --, node, /app/cli.js]
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8931"
+      - --allowed-hosts
+      - wikipedia-browser:8931
+      - --allowed-origins
+      - https://en.wikipedia.org
+      - --proxy-server
+      - http://wikipedia-egress:3128
+      - --proxy-bypass
+      - "<-loopback>"
+      - --sandbox
+      - --headless
+      - --browser
+      - chromium
+      - --isolated
+      - --block-service-workers
+      - --no-webmcp
+      - --idle-timeout
+      - "60000"
+      - --viewport-size
+      - 1280x800
+      - --image-responses
+      - only
+      - --output-dir
+      - /tmp/playwright-output
+      - --output-max-size
+      - "33554432"
+    networks: [wikipedia_browser]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=256m
+      - /home/node:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700
+    shm_size: 256mb
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./deploy/wikipedia/chromium-seccomp.json
+    healthcheck:
+      test: [CMD, node, -e, "require('node:net').connect(8931, '127.0.0.1').on('connect', function() { this.end() }).on('error', () => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  wikipedia-egress:
+    image: ubuntu/squid:6.6-24.04_edge@sha256:8a3baed477e2c282ab8aa5edad442f69873246964f225c5c2ae8364b6610963c
+    user: proxy
+    entrypoint: [/usr/sbin/squid]
+    command: [-N, -f, /etc/squid/squid.conf]
+    networks: [wikipedia_browser, wikipedia_uplink]
+    volumes:
+      - type: bind
+        source: ./deploy/wikipedia/squid.conf
+        target: /etc/squid/squid.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=16m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/3128"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+networks:
+  wikipedia_browser:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  wikipedia_uplink:

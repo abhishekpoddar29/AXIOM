@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AXIOM Phase 6 Canvas Fixture</title>
+  <style>
+    body { margin: 0; background: #111; color: #eee; font-family: sans-serif; }
+    canvas { display: block; margin: 16px auto; background: #1e293b; border: 1px solid #475569; }
+    #hud { text-align: center; font-size: 16px; }
+  </style>
+</head>
+<body>
+  <div id="hud">state=<span id="state">TITLE</span> x=<span id="pos-x">40</span> y=<span id="pos-y">20</span></div>
+  <canvas id="board" width="200" height="200"></canvas>
+  <script>
+    const canvas = document.getElementById("board");
+    const ctx = canvas.getContext("2d");
+    const stateEl = document.getElementById("state");
+    const xEl = document.getElementById("pos-x");
+    const yEl = document.getElementById("pos-y");
+    let state = "TITLE";
+    let x = 40;
+    let y = 20;
+
+    function draw() {
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = state === "PAUSED" ? "#f59e0b" : "#38bdf8";
+      ctx.fillRect(x, y, 24, 24);
+      stateEl.textContent = state;
+      xEl.textContent = String(x);
+      yEl.textContent = String(y);
+    }
+
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && state === "TITLE") {
+        state = "PLAYING";
+      } else if (state === "PLAYING" && event.key === "ArrowRight") {
+        x = Math.min(160, x + 20);
+      }
+      draw();
+    });
+
+    window.addEventListener("blur", () => {
+      if (state === "PLAYING") {
+        state = "PAUSED";
+        draw();
+      }
+    });
+
+    setInterval(() => {
+      if (state === "PLAYING") {
+        y = Math.min(160, y + 20);
+        draw();
+      }
+    }, 500);
+
+    draw();
+  </script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# syntax=docker/dockerfile:1
+# Pre-built local Web + Playwright check image for AXIOM Phase 6 (--pull never, --network none).
+# Includes Node 22, Chromium, and Playwright so Layer 1 (tsc/build/test) and on-demand Layer 2
+# virtual-clock Playwright GUI verification work cleanly offline.
+FROM mcr.microsoft.com/playwright:v1.52.0-noble
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    NODE_PATH=/opt/playwright/node_modules \
+    AXIOM_PLAYWRIGHT_ARGS=--no-sandbox \
+    CI=1 \
+    HOME=/tmp
+
+RUN mkdir -p /opt/playwright /workspace \
+    && npm --prefix /opt/playwright install --no-save playwright@1.52.0 typescript@5.8.3 \
+    && ln -s /opt/playwright/node_modules /node_modules \
+    && chown -R 1000:1000 /workspace
+
+USER 1000:1000
+WORKDIR /workspace
