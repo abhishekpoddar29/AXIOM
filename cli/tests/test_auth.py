@@ -30,7 +30,7 @@ def test_login_pkce_loopback_exchanges_code(monkeypatch: pytest.MonkeyPatch) -> 
 
         def json(self):
             return {
-                "virtual_key": "axm_live_abc123",
+                "api_key": "axm_live_abc123",
                 "handle": "devuser",
                 "email": "dev@example.com",
                 "plan": "free",
@@ -70,7 +70,7 @@ def test_login_pkce_loopback_exchanges_code(monkeypatch: pytest.MonkeyPatch) -> 
         open_browser=False,
         on_url=_simulate_browser,
     )
-    assert result["virtual_key"] == "axm_live_abc123"
+    assert result["api_key"] == "axm_live_abc123"
     assert captured_token_body["code"] == "test-code-42"
     assert len(captured_token_body["code_verifier"]) >= 43
 
@@ -131,7 +131,7 @@ def test_login_device_flow_polls_until_ready(monkeypatch: pytest.MonkeyPatch) ->
             calls["poll"] += 1
             if calls["poll"] == 1:
                 return _Resp(428, {"detail": "authorization_pending"})
-            return _Resp(200, {"virtual_key": "axm_live_device_ok", "handle": "sshuser", "plan": "free"})
+            return _Resp(200, {"api_key": "axm_live_device_ok", "handle": "sshuser", "plan": "free"})
 
     monkeypatch.setattr(httpx, "Client", _FakeClient)
     monkeypatch.setattr(auth.time, "sleep", lambda _s: None)
@@ -142,4 +142,4 @@ def test_login_device_flow_polls_until_ready(monkeypatch: pytest.MonkeyPatch) ->
         on_prompt=lambda uri, code: prompted.append((uri, code)),
     )
     assert prompted == [("https://axiom-gateway.fly.dev/auth/device/verify", "AXM-9999")]
-    assert res["virtual_key"] == "axm_live_device_ok"
+    assert res["api_key"] == "axm_live_device_ok"

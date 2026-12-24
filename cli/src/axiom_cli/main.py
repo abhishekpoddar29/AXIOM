@@ -74,7 +74,7 @@ def _cmd_login(args: argparse.Namespace, store: LocalStore) -> int:
         console.print(f"[bold red]Sign-in failed:[/bold red] {exc}")
         return 1
 
-    virtual_key = str(payload.get("virtual_key") or "").strip()
+    virtual_key = str(payload.get("api_key") or payload.get("virtual_key") or "").strip()
     if not virtual_key:
         console.print("[bold red]Sign-in failed:[/bold red] Gateway did not return a session key.")
         return 1

@@ -1,6 +1,6 @@
 """AXIOM Workspace CLI package."""
 
-__version__ = "0.1.0b1"
+__version__ = "0.1.0b2"
 
 DEFAULT_GATEWAY_URL = "https://axiom-gateway.fly.dev"
 DEFAULT_IMAGE_REPO = "ghcr.io/abhishekpoddar29"

@@ -119,3 +119,21 @@ def test_cli_config_byok_and_logout_flow(tmp_path: Path, monkeypatch: pytest.Mon
     assert rc == 0
     assert revoked and revoked[0][1] == "axm_live_demo_999"
     assert store.get_hosted_key() is None
+
+
+def test_cli_login_accepts_gateway_api_key_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = LocalStore(home=tmp_path, use_keyring=False)
+    monkeypatch.setattr(
+        cli_main,
+        "login_pkce",
+        lambda *_a, **_kw: {
+            "api_key": "axm_live_from_gateway_123",
+            "handle": "abhishekpoddar29",
+            "email": "abhi@example.com",
+            "plan": "free",
+        },
+    )
+    rc = cli_main.main(["login", "--no-browser"], store=store)
+    assert rc == 0
+    assert store.get_hosted_key() == "axm_live_from_gateway_123"
+    assert store.load_config()["handle"] == "abhishekpoddar29"

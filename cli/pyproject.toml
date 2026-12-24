@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "axiom-workspace"
-version = "0.1.0b1"
+version = "0.1.0b2"
 description = "Install and launch AXIOM, the local-first AI engineering workspace, in two commands."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
