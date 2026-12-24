@@ -15,5 +15,8 @@ RUN mkdir -p /opt/playwright /workspace \
     && ln -s /opt/playwright/node_modules /node_modules \
     && chown -R 1000:1000 /workspace
 
+LABEL org.opencontainers.image.source="https://github.com/abhishekpoddar29/AXIOM" \
+      org.opencontainers.image.description="AXIOM Phase 6 isolated Node + Playwright check sandbox"
+
 USER 1000:1000
 WORKDIR /workspace

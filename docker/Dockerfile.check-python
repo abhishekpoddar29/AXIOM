@@ -13,5 +13,8 @@ RUN pip install --no-cache-dir pytest==8.4.2 ruff==0.12.12 \
     && mkdir -p /workspace \
     && chown 1000:1000 /workspace
 
+LABEL org.opencontainers.image.source="https://github.com/abhishekpoddar29/AXIOM" \
+      org.opencontainers.image.description="AXIOM Phase 6 isolated Python check sandbox"
+
 USER 1000:1000
 WORKDIR /workspace

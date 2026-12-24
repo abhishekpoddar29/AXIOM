@@ -28,6 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 google-login = ["google-auth-oauthlib>=1.5,<2"]
 memory = ["langmem==0.0.30", "fastembed>=0.8,<0.9"]
+memory-lite = ["langmem==0.0.30"]
 
 [dependency-groups]
 dev = [

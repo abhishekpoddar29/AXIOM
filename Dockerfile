@@ -1,5 +1,5 @@
 # Pinned multi-platform image indexes; update deliberately with compatibility checks.
-FROM node:24.18.0-bookworm-slim@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d AS frontend
+FROM --platform=$BUILDPLATFORM node:24.18.0-bookworm-slim@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d AS frontend
 WORKDIR /frontend
 COPY ui/package.json ui/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
@@ -50,7 +50,26 @@ COPY tests ./tests
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q", "-o", "cache_dir=/tmp/pytest-cache"]
 
-# The final/default target contains production dependencies only.
+# Slim beta distribution image: keeps LangMem cross-chat memory, omits heavy local ONNX fastembed.
+FROM base AS runtime-beta
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --no-dev --extra memory-lite --no-install-project
+COPY README.md config.toml ./
+COPY src ./src
+COPY skills ./skills
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --no-dev --extra memory-lite --no-editable
+COPY --from=frontend /frontend/dist /app/ui/dist
+LABEL org.opencontainers.image.source="https://github.com/abhishekpoddar29/AXIOM" \
+      org.opencontainers.image.description="AXIOM local-first AI engineering workspace (slim beta runtime)"
+USER 10001:10001
+EXPOSE 7860
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=3 \
+    CMD ["python", "-c", "import os, urllib.request; response = urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('AXIOM_PORT', '7860') + '/healthz', timeout=3); response.close()"]
+CMD ["python", "-m", "axiom"]
+
+# The final/default target contains full local production dependencies.
 FROM base AS runtime
 RUN --mount=type=cache,target=/root/.cache/uv \
     UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --no-dev --extra memory --no-install-project
@@ -60,6 +79,8 @@ COPY skills ./skills
 RUN --mount=type=cache,target=/root/.cache/uv \
     UV_CACHE_DIR=/root/.cache/uv uv sync --frozen --no-dev --extra memory --no-editable
 COPY --from=frontend /frontend/dist /app/ui/dist
+LABEL org.opencontainers.image.source="https://github.com/abhishekpoddar29/AXIOM" \
+      org.opencontainers.image.description="AXIOM local-first AI engineering workspace"
 USER 10001:10001
 EXPOSE 7860
 STOPSIGNAL SIGTERM
