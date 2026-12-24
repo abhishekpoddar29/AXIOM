@@ -188,6 +188,7 @@ def write_runtime_config(
     bindings: list[ProjectBinding],
     *,
     address_name: str | None = None,
+    enable_public_web: bool = False,
 ) -> Path:
     """Write a clean, beta-ready config.toml for the runtime container."""
     lines = [
@@ -240,7 +241,7 @@ def write_runtime_config(
             "connect_timeout_seconds = 12",
             "",
             "[mcp.public-web]",
-            "enabled = false",
+            f"enabled = {'true' if enable_public_web else 'false'}",
             'transport = "stdio"',
             'command = "python"',
             'args = ["-m", "axiom.web_connector", "public"]',
@@ -308,39 +309,49 @@ def _spawn_sidecar(
     token_env: str,
     token: str,
     log_path: Path,
-) -> int:
+) -> subprocess.Popen[bytes]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = log_path.open("ab")
     cmd = [sys.executable, "-m", module, "--host", "127.0.0.1", "--port", str(port)]
     env = _runner_python_env({token_env: token})
-    kwargs: dict[str, Any] = {
+    base_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": log_file,
         "stderr": log_file,
+        "close_fds": True,
         "env": env,
     }
-    if os.name == "nt":
-        creationflags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        )
-        kwargs["creationflags"] = creationflags
-    else:
-        kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(cmd, **kwargs)
+        if os.name == "nt":
+            # Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW (MSDN marks them mutually exclusive).
+            base_flags = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+            try:
+                return subprocess.Popen(cmd, creationflags=base_flags | breakaway, **base_kwargs)
+            except OSError:
+                return subprocess.Popen(cmd, creationflags=base_flags, **base_kwargs)
+        return subprocess.Popen(cmd, start_new_session=True, **base_kwargs)
     finally:
         log_file.close()
-    return proc.pid
 
 
-def _wait_sidecar(port: int, token: str, timeout: float = 10.0) -> bool:
+def _wait_sidecar(
+    port: int,
+    token: str,
+    *,
+    proc: subprocess.Popen[bytes] | None = None,
+    timeout: float = 25.0,
+) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if _sidecar_health(port, token):
             return True
-        time.sleep(0.3)
+        if proc is not None and proc.poll() is not None:
+            return False
+        time.sleep(0.35)
     return False
 
 
@@ -362,15 +373,15 @@ def start_sidecars(
     else:
         if on_status:
             on_status("Starting local Docker sandbox runner (127.0.0.1:8789)...")
-        pid = _spawn_sidecar(
+        proc = _spawn_sidecar(
             "axiom.sandbox_runner",
             SANDBOX_PORT,
             "AXIOM_SANDBOX_TOKEN",
             tokens["sandbox_token"],
             logs_dir / "sandbox_runner.log",
         )
-        if _wait_sidecar(SANDBOX_PORT, tokens["sandbox_token"], timeout=10.0):
-            state["sandbox_pid"] = pid
+        state["sandbox_pid"] = proc.pid
+        if _wait_sidecar(SANDBOX_PORT, tokens["sandbox_token"], proc=proc, timeout=25.0):
             status["sandbox"] = True
 
     if win:
@@ -379,15 +390,15 @@ def start_sidecars(
         else:
             if on_status:
                 on_status("Starting Windows folder connector (127.0.0.1:8788)...")
-            pid = _spawn_sidecar(
+            proc = _spawn_sidecar(
                 "axiom.windows_connector",
                 WINDOWS_PORT,
                 "AXIOM_WINDOWS_TOKEN",
                 tokens["windows_token"],
                 logs_dir / "windows_connector.log",
             )
-            if _wait_sidecar(WINDOWS_PORT, tokens["windows_token"], timeout=10.0):
-                state["windows_pid"] = pid
+            state["windows_pid"] = proc.pid
+            if _wait_sidecar(WINDOWS_PORT, tokens["windows_token"], proc=proc, timeout=25.0):
                 status["windows"] = True
 
     store.save_sidecars(state)
@@ -455,8 +466,11 @@ def build_docker_run_command(
         "no-new-privileges:true",
         "--tmpfs",
         "/tmp:rw,nosuid,nodev,mode=1777",
-        "--add-host",
-        "host.docker.internal:host-gateway",
+        *(
+            ["--add-host", "host.docker.internal:host-gateway"]
+            if sys.platform.startswith("linux")
+            else []
+        ),
         "-p",
         f"127.0.0.1:{port}:7860",
         "-v",
@@ -612,6 +626,7 @@ def start_runtime(
     api_key: str,
     project_dirs: list[str] | None = None,
     with_web_sandbox: bool = False,
+    enable_public_web: bool = False,
     enable_sidecars: bool = True,
     pull_always: bool = False,
     on_status: Callable[[str], None] | None = None,
@@ -637,6 +652,7 @@ def start_runtime(
         store,
         bindings,
         address_name=cfg.get("handle"),
+        enable_public_web=enable_public_web,
     )
 
     _remove_container_if_exists(docker_bin)
@@ -650,8 +666,8 @@ def start_runtime(
         auth_mode=auth_mode,
         gateway_url=gateway_url,
         api_key=api_key,
-        sandbox_token=tokens["sandbox_token"] if sidecars.get("sandbox") else None,
-        windows_token=tokens["windows_token"] if sidecars.get("windows") else None,
+        sandbox_token=tokens["sandbox_token"] if enable_sidecars else None,
+        windows_token=tokens["windows_token"] if (enable_sidecars and os.name == "nt") else None,
     )
 
     if on_status:

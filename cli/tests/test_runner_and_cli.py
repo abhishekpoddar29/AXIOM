@@ -70,10 +70,11 @@ def test_runtime_config_is_valid_toml_and_has_no_personal_name_leak(tmp_path: Pa
     bindings = runner.resolve_project_bindings([str(proj_a), str(proj_b)])
     assert [b.id for b in bindings] == ["my-app", "my-app-2"]
 
-    cfg_path = runner.write_runtime_config(store, bindings)
+    cfg_path = runner.write_runtime_config(store, bindings, enable_public_web=True)
     parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     assert "address_name" not in parsed["personality"]
     assert parsed["sandbox"]["python_image"] == "axiom-check-python"
+    assert parsed["mcp"]["public-web"]["enabled"] is True
     assert len(parsed["projects"]) == 2
     assert parsed["projects"][0]["container_path"] == "/projects/my-app"
     assert parsed["projects"][1]["container_path"] == "/projects/my-app-2"

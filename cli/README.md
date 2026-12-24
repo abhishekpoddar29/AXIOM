@@ -22,6 +22,7 @@ axiom up
 ## Everyday Commands
 
 ```powershell
+axiom up --full                 # Full capability: Python + Web/Playwright sandboxes, folder picker, web/PDF & weather
 axiom up --project ./my-app     # Attach a folder directly (macOS / Linux / CLI shortcut)
 axiom up --with-web-sandbox     # Pre-pull Node + Playwright check sandbox upfront
 axiom usage                     # View daily & monthly credits and active plan

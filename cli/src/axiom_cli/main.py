@@ -132,6 +132,7 @@ def _cmd_up(args: argparse.Namespace, store: LocalStore) -> int:
     tag = args.tag or cfg["image_tag"] or DEFAULT_IMAGE_TAG
     try:
         auth_mode, api_key = _resolve_active_credentials(store)
+        with_web = bool(args.with_web_sandbox or args.full)
         info = start_runtime(
             store,
             port=port,
@@ -140,7 +141,8 @@ def _cmd_up(args: argparse.Namespace, store: LocalStore) -> int:
             gateway_url=cfg["gateway_url"],
             api_key=api_key,
             project_dirs=args.project,
-            with_web_sandbox=bool(args.with_web_sandbox),
+            with_web_sandbox=with_web,
+            enable_public_web=bool(args.full),
             enable_sidecars=not args.no_sidecars,
             pull_always=bool(args.pull),
             on_status=lambda msg: console.print(f"[cyan]•[/cyan] {msg}"),
@@ -371,6 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--port", type=int, help="Localhost port (default: 7860).")
     p_up.add_argument("--tag", help=f"Docker image tag (default: {DEFAULT_IMAGE_TAG}).")
     p_up.add_argument("--project", action="append", help="Mount a local project folder into AXIOM (repeatable).")
+    p_up.add_argument("--full", action="store_true", help="Enable all capabilities at once (Python + Web/Playwright sandboxes, Windows folder picker, public web/PDF & weather tools).")
     p_up.add_argument("--with-web-sandbox", action="store_true", help="Also pull the Chromium web verification sandbox.")
     p_up.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically.")
     p_up.add_argument("--no-sidecars", action="store_true", help="Skip local sandbox runner and Windows folder picker.")
