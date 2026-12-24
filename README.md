@@ -262,4 +262,4 @@ Built-in agent skill guides live in [skills/project-work](skills/project-work/SK
 ## What's Next
 
 - [x] **Local-First v1 Complete** — Private chats & projects, cross-chat memory, safe folder editing with approvals, isolated code/UI testing with live preview, attachments, in-UI BYOK, backups, and Windows tray.
-- [ ] **2-Command Beta Installer (`axiom-cli`)** — Install AXIOM with `uv tool install axiom-cli`, sign in once (`axiom login`), and launch with `axiom up` on Windows, macOS, and Linux — zero manual setup, zero cloning, with prebuilt images and optional hosted credits or free BYOK.
+- [x] **2-Command Beta Installer (`axiom-workspace`)** — Install AXIOM with `uv tool install axiom-workspace`, sign in once (`axiom login`), and launch with `axiom up` on Windows, macOS, and Linux — zero manual setup, zero cloning, with prebuilt images and optional hosted credits or free BYOK.
