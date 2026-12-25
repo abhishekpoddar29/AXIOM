@@ -3,7 +3,6 @@
 <p>
   <img src="ui/public/assets/axiom.svg" width="88" height="88" align="absmiddle" alt="AXIOM Logo" />
   &nbsp;&nbsp;
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-F59E0B?style=flat-square&logo=gnu&logoColor=white" align="absmiddle" alt="License: AGPL-3.0" /></a>
 </p>
 
 # AXIOM
@@ -19,6 +18,7 @@
   <a href="#how-axiom-keeps-you-safe"><strong>Safety</strong></a> •
   <a href="#plans--byok"><strong>Free &amp; BYOK</strong></a> •
   <a href="#license--commercial-use"><strong>License</strong></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-F59E0B?style=flat-square&logo=gnu&logoColor=white" align="absmiddle" alt="License: AGPL-3.0" /></a>
 </p>
 
 <p>
