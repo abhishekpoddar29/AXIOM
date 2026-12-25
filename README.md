@@ -18,7 +18,6 @@
   <a href="#how-axiom-keeps-you-safe"><strong>Safety</strong></a> •
   <a href="#plans--byok"><strong>Free &amp; BYOK</strong></a> •
   <a href="#license--commercial-use"><strong>License</strong></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-F59E0B?style=flat-square&logo=gnu&logoColor=white" align="absmiddle" alt="License: AGPL-3.0" /></a>
 </p>
 
 <p>
@@ -26,6 +25,7 @@
   <img src="https://img.shields.io/badge/Runs-100%25%20Locally-22C55E?style=flat-square" alt="Runs Locally" />
   <img src="https://img.shields.io/badge/Sandbox-Offline%20Docker-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Offline Docker Sandbox" />
   <img src="https://img.shields.io/badge/PyPI-axiom--workspace-0b1114?style=flat-square&logo=pypi&logoColor=38BDF8" alt="PyPI Package" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-F59E0B?style=flat-square&logo=gnu&logoColor=white" align="absmiddle" alt="License: AGPL-3.0" /></a>
 </p>
 
 </div>
