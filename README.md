@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="ui/public/assets/axiom.svg" width="88" height="88" alt="AXIOM Logo" />
+<p>
+  <img src="ui/public/assets/axiom.svg" width="88" height="88" align="absmiddle" alt="AXIOM Logo" />
+  &nbsp;&nbsp;
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-F59E0B?style=flat-square&logo=gnu&logoColor=white" align="absmiddle" alt="License: AGPL-3.0" /></a>
+</p>
 
 # AXIOM
 
@@ -13,7 +17,8 @@
   <a href="https://pypi.org/project/axiom-workspace/"><strong>PyPI (<code>axiom-workspace</code>)</strong></a> •
   <a href="#quick-start-3-commands"><strong>Quick Start</strong></a> •
   <a href="#how-axiom-keeps-you-safe"><strong>Safety</strong></a> •
-  <a href="#plans--byok"><strong>Free &amp; BYOK</strong></a>
+  <a href="#plans--byok"><strong>Free &amp; BYOK</strong></a> •
+  <a href="#license--commercial-use"><strong>License</strong></a>
 </p>
 
 <p>
@@ -200,6 +205,23 @@ Built-in agent skill guides live in [skills/project-work](skills/project-work/SK
 
 ---
 
+## License & Commercial Use
+
+Copyright © 2026 **Abhishek Poddar**.
+
+The AXIOM core repository is licensed under the **GNU Affero General Public License v3.0 or later ([AGPL-3.0](LICENSE))**. *(The lightweight `axiom-workspace` CLI installer in `cli/` is MIT-licensed; AXIOM's separate cloud gateway and commercial services remain proprietary and All Rights Reserved.)*
+
+### Standard AGPL-3.0 Terms in Plain English
+- **Permitted (Free):** You may inspect the source code, run AXIOM privately on your own machine or internal workstations, and fork or modify it under the terms of AGPL-3.0.
+- **Required (Copyleft & Attribution):** If you distribute modified versions of AXIOM **or** host a modified version as a network/cloud service for other users, you **must** make the complete corresponding source code of your entire modified work publicly available under **AGPL-3.0** and preserve all copyright and license notices.
+- **Commercial / Enterprise Dual-Licensing:** Organizations that wish to embed AXIOM into proprietary software, deploy modified builds privately without AGPL-3.0 source-disclosure obligations, or obtain enterprise support can request a separate **Commercial License** by contacting **[abhiramos5829@gmail.com](mailto:abhiramos5829@gmail.com)**.
+- **No Warranty:** AXIOM is provided *"AS IS"* without warranty of any kind, as detailed in Sections 15–16 of [LICENSE](LICENSE).
+
+> [!WARNING]
+> **Strict Open-Core Notice:** Taking this codebase, stripping attribution, repackaging it inside a closed-source product, or operating a modified proprietary hosted/SaaS offering **without either releasing your full source code under AGPL-3.0 or holding a signed Commercial License from the copyright holder is a violation of the GNU AGPL-3.0 license.**
+
+---
+
 <div align="center">
-  <p>Built by <a href="https://github.com/abhishekpoddar29">Abhishek Poddar</a> · <a href="https://axiom-workspace.abhiramos5829.workers.dev/">Website</a> · <a href="mailto:abhiramos5829@gmail.com">abhiramos5829@gmail.com</a></p>
+  <p>Built by <a href="https://github.com/abhishekpoddar29">Abhishek Poddar</a> · <a href="https://axiom-workspace.abhiramos5829.workers.dev/">Website</a> · <a href="LICENSE">AGPL-3.0 License</a> · <a href="mailto:abhiramos5829@gmail.com">abhiramos5829@gmail.com</a></p>
 </div>

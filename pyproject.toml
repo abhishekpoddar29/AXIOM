@@ -7,6 +7,8 @@ name = "axiom-assistant"
 version = "0.1.0"
 description = "A local-first assistant with durable project chat."
 readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "Abhishek Poddar" }]
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "deepagents==0.7.32",
