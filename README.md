@@ -38,7 +38,7 @@
 
 ```powershell
 # 1. Install the AXIOM CLI once
-uv tool install axiom-workspace --prerelease=allow
+uv tool install axiom-workspace
 
 # 2. Sign in once with GitHub (saves your session key securely in OS Keyring)
 axiom login
