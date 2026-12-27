@@ -121,7 +121,7 @@ axiom logout                    # Revoke your hosted session key and sign out
 
 To upgrade the CLI to the latest release:
 ```powershell
-uv tool install axiom-workspace --prerelease=allow --upgrade --refresh
+uv tool upgrade axiom-workspace --refresh
 ```
 
 ---
