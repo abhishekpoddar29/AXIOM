@@ -16,7 +16,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from deepagents import create_deep_agent
@@ -27,6 +27,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.store.sqlite.aio import AsyncSqliteStore
 from langgraph.types import Command
+from pydantic import BeforeValidator
 
 from axiom._checkpoint_compat import (
     BROWSER_INTERACTION_MCP_SHA256,
@@ -179,6 +180,30 @@ use save_document directly on /project/... without opening a candidate.
 
 INSTALL_SANDBOX_DEPS = "install_sandbox_deps"
 _EXTERNAL_REVIEW_TOOLS = {SUBMIT_PREVIEW, TYPE_NOTEPAD, INSTALL_SANDBOX_DEPS} | WINDOWS_REVIEW_TOOLS
+_DEPS_ECOSYSTEM_ALIASES: dict[str, str] = {
+    "python": "python",
+    "py": "python",
+    "pypi": "python",
+    "pip": "python",
+    "node": "node",
+    "nodejs": "node",
+    "npm": "node",
+    "js": "node",
+    "javascript": "node",
+    "ts": "node",
+    "typescript": "node",
+}
+
+
+def _normalize_deps_ecosystem(raw: object) -> str:
+    return _DEPS_ECOSYSTEM_ALIASES.get(str(raw or "").strip().lower(), "")
+
+
+def _coerce_deps_ecosystem(raw: object) -> object:
+    return _normalize_deps_ecosystem(raw) or raw
+
+
+_DepsEcosystem = Annotated[Literal["python", "node"], BeforeValidator(_coerce_deps_ecosystem)]
 
 ModelFactory = Callable[[dict[str, Any]], BaseChatModel]
 
@@ -1510,12 +1535,13 @@ class Runtime:
         @tool
         async def install_sandbox_deps(
             runtime: ToolRuntime,
-            ecosystem: str,
+            ecosystem: _DepsEcosystem,
             packages: list[str],
             candidate_id: str | None = None,
         ) -> ToolMessage:
-            """Install verified Python (PyPI) or Node (npm) packages into the offline sandbox.
+            """Install verified Python or Node packages into the offline sandbox.
 
+            Set ecosystem='python' (for PyPI packages) or ecosystem='node' (for npm packages).
             Packages are verified against OSV.dev malware/CVE advisories and official registries,
             downloaded without install scripts in a no-source throwaway container, and installed
             strictly offline inside the candidate's `--network none` container. Always requires
@@ -1531,8 +1557,8 @@ class Runtime:
                     status="error",
                 )
             try:
-                eco = str(ecosystem or "").strip().lower()
-                if eco not in {"python", "node"}:
+                eco = _normalize_deps_ecosystem(ecosystem)
+                if not eco:
                     raise WorkspaceError("ecosystem must be 'python' or 'node'.")
                 cand = await self.workspace.require_active_candidate(run, candidate_id)
                 resolved_img = self.sandbox.resolve_image("python" if eco == "python" else "web")
@@ -2851,9 +2877,9 @@ class Runtime:
                             deps_notes: dict[str, str] = {}
                             for key, action in deps_requests:
                                 args = action.get("args") or {}
-                                eco = str(args.get("ecosystem") or "").strip().lower()
+                                eco = _normalize_deps_ecosystem(args.get("ecosystem"))
                                 pkgs = args.get("packages")
-                                if eco not in {"python", "node"} or not isinstance(pkgs, list) or not pkgs:
+                                if not eco or not isinstance(pkgs, list) or not pkgs:
                                     raise WorkspaceError(
                                         "Invalid install_sandbox_deps request: provide ecosystem ('python'|'node') and non-empty packages list."
                                     )

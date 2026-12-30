@@ -1716,7 +1716,7 @@ class Workspace:
 
             current_run = await self.store.get_run(run.id)
             approved = (current_run.outcome.get("review_decision") or {}).get("preconditions", {})
-            if run.selection["workspace"]["mode"] == "review":
+            if run.selection["workspace"]["mode"] == "review" and not direct_user_commit:
                 for rel in (*diff.created, *diff.updated, *diff.deleted):
                     if rel in already_verified:
                         continue

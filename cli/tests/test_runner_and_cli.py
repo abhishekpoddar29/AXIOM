@@ -138,3 +138,30 @@ def test_cli_login_accepts_gateway_api_key_field(tmp_path: Path, monkeypatch: py
     assert rc == 0
     assert store.get_hosted_key() == "axm_live_from_gateway_123"
     assert store.load_config()["handle"] == "abhishekpoddar29"
+
+
+def test_stop_runtime_runs_graceful_stop_orphan_sweep_then_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = LocalStore(home=tmp_path, use_keyring=False)
+    events: list[str] = []
+
+    monkeypatch.setattr(runner.shutil, "which", lambda _name: "docker")
+    monkeypatch.setattr(runner, "_container_state", lambda _bin: "running")
+
+    def fake_run(cmd, **_kwargs):
+        events.append(" ".join(cmd[:4]))
+        return None
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "_remove_container_if_exists", lambda _bin: events.append("rm_runtime"))
+    monkeypatch.setattr(runner, "_cleanup_managed_sandboxes", lambda _bin: events.append("sweep_sandboxes"))
+    monkeypatch.setattr(runner, "stop_sidecars", lambda _store: events.append("stop_sidecars"))
+
+    assert runner.stop_runtime(store) is True
+    assert events == [
+        "docker stop -t 15",
+        "rm_runtime",
+        "sweep_sandboxes",
+        "stop_sidecars",
+    ]

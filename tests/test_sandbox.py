@@ -285,6 +285,8 @@ def test_parse_and_validate_packages_blocks_unsafe_specifiers() -> None:
         ("httpx", "httpx==0.28.1"),
         ("pydantic", "pydantic>=2.0"),
     ]
+    assert parse_and_validate_packages("pypi", ["httpx==0.28.1"]) == [("httpx", "httpx==0.28.1")]
+    assert parse_and_validate_packages("npm", ["zod@3.24.0"]) == [("zod", "zod@3.24.0")]
     assert parse_and_validate_packages("node", ["@types/node@22.0.0", "zod"]) == [
         ("@types/node", "@types/node@22.0.0"),
         ("zod", "zod"),
@@ -470,6 +472,51 @@ async def test_runner_max_containers_eviction_and_idle_reaper() -> None:
     assert reaped == [c2]
     assert c2 not in fake.containers
     assert c3 in fake.containers
+
+
+async def test_sandbox_client_recovers_transparently_when_stale_container_was_removed(
+    tmp_path: Path,
+) -> None:
+    """After `axiom down` or TTL reaping, a stale container_id (404) recreates cleanly."""
+    candidate_dir = tmp_path / "cand-recover"
+    candidate_dir.mkdir()
+    (candidate_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+    fake = FakeDockerCLI()
+    runner = SandboxRunner(fake)
+    app = create_app(runner, TEST_TOKEN)
+    # Run via aiohttp-compatible FastAPI TestServer? Even simpler: lightweight aiohttp bridge.
+    async def handle(request: web.Request) -> web.Response:
+        action = request.match_info["action"]
+        body = await request.json()
+        try:
+            if action == "create":
+                return web.json_response(await runner.create(body))
+            if action == "sync_and_exec":
+                return web.json_response(await runner.sync_and_exec(body))
+            return web.json_response({"detail": "not found"}, status=404)
+        except RunnerError as exc:
+            return web.json_response({"detail": str(exc)}, status=exc.status_code)
+
+    srv_app = web.Application()
+    srv_app.router.add_post("/v1/{action}", handle)
+    srv = web.AppRunner(srv_app)
+    await srv.setup()
+    site = web.TCPSite(srv, "127.0.0.1", 0)
+    await site.start()
+    try:
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        client = SandboxClient(f"http://127.0.0.1:{port}", TEST_TOKEN)
+        stale_cid = "d" * 64  # Does NOT exist in fake.containers (simulates post-`axiom down`)!
+        res = await client.run_check(
+            candidate_dir, "cand-recover", "pytest -q", image="python", container_id=stale_cid
+        )
+        assert res.passed is True
+        assert res.container_id != stale_cid
+        assert res.container_id in fake.containers
+    finally:
+        await srv.cleanup()
+        _ = app
 
 
 async def test_runner_http_auth_ownership_and_sync_exec() -> None:

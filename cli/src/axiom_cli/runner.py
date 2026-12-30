@@ -565,6 +565,22 @@ def build_docker_run_command(
     return argv, env
 
 
+def _sidecar_cleanup_all(port: int, token: str) -> bool:
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                f"http://127.0.0.1:{port}/v1/cleanup_all",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                content=b"{}",
+            )
+            return resp.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
 def _cleanup_managed_sandboxes(docker_bin: str) -> None:
     """Remove any orphaned AXIOM-managed sandbox check containers on shutdown."""
     proc = subprocess.run(
@@ -684,6 +700,8 @@ def start_runtime(
     )
 
     _remove_container_if_exists(docker_bin)
+    if not (sidecars.get("sandbox") and _sidecar_cleanup_all(SANDBOX_PORT, tokens["sandbox_token"])):
+        _cleanup_managed_sandboxes(docker_bin)
     local_token = secrets.token_urlsafe(32)
 
     argv, env = build_docker_run_command(

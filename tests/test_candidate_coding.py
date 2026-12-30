@@ -821,3 +821,50 @@ async def test_turn_bounded_direct_apply_discard_and_edit_mode_approval(tmp_path
 
     # Closing Runtime while a candidate container is open must clean up the container automatically!
     assert len(stub2.cleaned) == 1
+
+
+async def test_review_mode_direct_apply_and_pypi_alias_normalization(tmp_path: Path) -> None:
+    """Covers exact live v0.1.1 catches: 1-click Commit Card in review mode & ecosystem='pypi' alias."""
+    settings, root = make_settings(tmp_path)
+    (root / "app.py").write_bytes(b"print('v1')\n")
+    stub = StubSandboxClient()
+
+    driver = DocumentDriver(
+        stages=[
+            step("open_candidate", {}),
+            step("install_sandbox_deps", {"ecosystem": "pypi", "packages": ["httpx==0.28.1"]}),
+            step("write_file", {"file_path": "/workspace/notes.html", "content": "<h1>Notes</h1>\n"}),
+            step("run_candidate_check", {"command": "pytest -q", "network_mode": "offline"}),
+        ]
+    )
+    async with Runtime.open(settings, model_factory=driver.factory, sandbox_client=stub) as runtime:
+        project = await runtime.create_project("ReviewCommit", mount_id="proj")
+        await runtime.configure_workspace(project.id, "proj", "review", 1)
+        chat = await runtime.store.create_chat(project.id)
+
+        run = await runtime.submit(chat.id, "Install httpx and build notes.html", "flash", "sub-rev-1")
+        await wait_idle(runtime)
+        paused = await runtime.store.get_run(run.id)
+        assert paused.status == "paused"
+
+        # ecosystem="pypi" normalized cleanly -> OSV verified & Approve enabled!
+        view = await runtime.view(chat.id)
+        review = view["pending_review"]
+        assert review is not None
+        assert review["can_decide"] is True, review
+        action = review["interrupts"][0]["action_requests"][0]
+        assert "Verified via OSV.dev + official registry" in action["description"]
+
+        await runtime.decide(run.id, review["review_token"], approve_all(review), decision_id="dec-pypi")
+        await wait_idle(runtime)
+        done = await runtime.store.get_run(run.id)
+        assert done.status == "completed"
+        assert len(stub.deps_installed) == 1
+        assert stub.deps_installed[0]["ecosystem"] == "python"
+        assert not (root / "notes.html").exists()
+
+        # 1-click direct apply in REVIEW mode succeeds with SHA-256 freshness & readback!
+        receipt = await runtime.apply_chat_candidate(chat.id)
+        assert receipt["status"] == "applied"
+        assert (root / "notes.html").read_bytes() == b"<h1>Notes</h1>\n"
+        assert len(stub.cleaned) == 1

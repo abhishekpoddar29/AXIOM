@@ -256,11 +256,32 @@ def _clean_text(raw: bytes, limit: int = 64_000) -> str:
     return _CONTROL_RE.sub("?", text)
 
 
+_ECOSYSTEM_ALIASES: dict[str, str] = {
+    "python": "python",
+    "py": "python",
+    "pypi": "python",
+    "pip": "python",
+    "node": "node",
+    "nodejs": "node",
+    "npm": "node",
+    "js": "node",
+    "javascript": "node",
+    "ts": "node",
+    "typescript": "node",
+}
+
+
+def normalize_ecosystem(ecosystem: str) -> str:
+    """Normalize ecosystem names/aliases ('pypi' -> 'python', 'npm' -> 'node')."""
+    eco = _ECOSYSTEM_ALIASES.get(str(ecosystem or "").strip().lower(), "")
+    if not eco:
+        raise RunnerError("ecosystem must be 'python' or 'node'.", status_code=422)
+    return eco
+
+
 def parse_and_validate_packages(ecosystem: str, packages: list[str]) -> list[tuple[str, str]]:
     """Strictly validate registry package specifiers; reject URLs, flags, paths, and shell chars."""
-    eco = str(ecosystem or "").strip().lower()
-    if eco not in {"python", "node"}:
-        raise RunnerError("ecosystem must be 'python' or 'node'.", status_code=422)
+    eco = normalize_ecosystem(ecosystem)
     if not isinstance(packages, list) or not (1 <= len(packages) <= MAX_DEPS_PACKAGES):
         raise RunnerError(
             f"Provide between 1 and {MAX_DEPS_PACKAGES} package specifiers.", status_code=422
@@ -1024,7 +1045,7 @@ class SandboxRunner:
         return await asyncio.to_thread(verify_packages_online, ecosystem, parsed)
 
     async def verify_deps(self, body: dict[str, Any]) -> dict[str, Any]:
-        ecosystem = str(body.get("ecosystem", "")).strip().lower()
+        ecosystem = normalize_ecosystem(str(body.get("ecosystem", "")))
         packages = body.get("packages")
         parsed = parse_and_validate_packages(ecosystem, packages if isinstance(packages, list) else [])
         if not self._allow_deps_fetch:
@@ -1051,7 +1072,7 @@ class SandboxRunner:
             )
         container_id = self._validate_container_id(str(body.get("container_id", "")))
         candidate_id = self._validate_candidate_id(str(body.get("candidate_id", "")))
-        ecosystem = str(body.get("ecosystem", "")).strip().lower()
+        ecosystem = normalize_ecosystem(str(body.get("ecosystem", "")))
         packages = body.get("packages")
         parsed = parse_and_validate_packages(ecosystem, packages if isinstance(packages, list) else [])
         specs = [spec for _, spec in parsed]
@@ -1079,7 +1100,8 @@ class SandboxRunner:
             if ecosystem == "python":
                 dl_res = await self._cli.run(
                     "container", "exec", "--workdir", "/deps", fetch_cid,
-                    "pip", "download", "--only-binary=:all:", "--dest", "/deps", "--no-input", "--", *specs,
+                    "pip", "download", "--only-binary=:all:", "--no-cache-dir",
+                    "--dest", "/deps", "--no-input", "--", *specs,
                     timeout=180.0,
                     output_limit=256 * 1024,
                     check=False,
@@ -1087,7 +1109,8 @@ class SandboxRunner:
             else:
                 dl_res = await self._cli.run(
                     "container", "exec", "--workdir", "/deps", fetch_cid,
-                    "npm", "pack", "--pack-destination", "/deps", "--ignore-scripts", "--", *specs,
+                    "npm", "install", "--prefix", "/deps", "--ignore-scripts",
+                    "--no-audit", "--no-fund", "--", *specs,
                     timeout=180.0,
                     output_limit=256 * 1024,
                     check=False,
@@ -1133,7 +1156,7 @@ class SandboxRunner:
                 )
                 inst_res = await self._cli.run(
                     "container", "exec", "--workdir", "/workspace", container_id,
-                    "/workspace/.venv/bin/pip", "install", "--no-index",
+                    "/workspace/.venv/bin/pip", "install", "--no-index", "--no-cache-dir",
                     "--find-links", "/tmp/axiom-deps", "--no-input", "--", *specs,
                     timeout=180.0,
                     output_limit=256 * 1024,
@@ -1144,7 +1167,9 @@ class SandboxRunner:
                     "container", "exec", "--workdir", "/workspace", container_id,
                     "/bin/sh", "-c",
                     "mkdir -p /workspace/node_modules && "
-                    "npm install --offline --ignore-scripts --no-audit --no-fund --prefix /workspace /tmp/axiom-deps/*.tgz",
+                    "if [ -d /tmp/axiom-deps/node_modules ]; then "
+                    "cp -a /tmp/axiom-deps/node_modules/. /workspace/node_modules/; "
+                    "else npm install --offline --ignore-scripts --no-audit --no-fund --prefix /workspace /tmp/axiom-deps/*.tgz; fi",
                     timeout=180.0,
                     output_limit=256 * 1024,
                     check=False,

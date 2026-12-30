@@ -272,6 +272,11 @@ class SandboxClient:
             timeout=20.0,
         )
 
+    @staticmethod
+    def _is_missing_container(exc: SandboxError) -> bool:
+        msg = str(exc).lower()
+        return "(404)" in msg or "not found" in msg or "no such container" in msg
+
     async def install_deps(
         self,
         candidate_id: str,
@@ -286,16 +291,23 @@ class SandboxClient:
         cid = container_id or await self.create_container(
             candidate_id, image=resolved_img, network_mode="offline"
         )
-        return await self._post(
-            "install_deps",
-            {
-                "container_id": cid,
-                "candidate_id": candidate_id,
-                "ecosystem": ecosystem,
-                "packages": list(packages),
-            },
-            timeout=240.0,
-        )
+        payload = {
+            "container_id": cid,
+            "candidate_id": candidate_id,
+            "ecosystem": ecosystem,
+            "packages": list(packages),
+        }
+        try:
+            return await self._post("install_deps", payload, timeout=240.0)
+        except SandboxError as exc:
+            if container_id and self._is_missing_container(exc):
+                cid = await self.create_container(
+                    candidate_id, image=resolved_img, network_mode="offline"
+                )
+                return await self._post(
+                    "install_deps", {**payload, "container_id": cid}, timeout=240.0
+                )
+            raise
 
     async def run_check(
         self,
@@ -356,30 +368,44 @@ class SandboxClient:
                 candidate_id, image=resolved_img, network_mode=network_mode
             )
 
-        req_payload = {
-            "container_id": cid,
-            "candidate_id": candidate_id,
-            "command": command,
-            "tar_b64": base64.b64encode(bundle.archive).decode("ascii"),
-            "manifest": bundle.manifest.to_dict(),
-            "timeout_seconds": timeout_seconds,
-            "preserve_caches": preserve_caches,
-            "collect_keyframes": collect_keyframes,
-        }
-        res: dict[str, Any] | None = None
-        if on_event is not None:
-            res = await self._post_stream(
-                "sync_and_exec_stream",
-                req_payload,
-                on_event=on_event,
-                timeout=timeout_seconds + 60.0,
-            )
-        if res is None:
-            res = await self._post(
-                "sync_and_exec",
-                req_payload,
-                timeout=timeout_seconds + 60.0,
-            )
+        async def _exec_in_container(target_cid: str) -> dict[str, Any]:
+            req_payload = {
+                "container_id": target_cid,
+                "candidate_id": candidate_id,
+                "command": command,
+                "tar_b64": base64.b64encode(bundle.archive).decode("ascii"),
+                "manifest": bundle.manifest.to_dict(),
+                "timeout_seconds": timeout_seconds,
+                "preserve_caches": preserve_caches,
+                "collect_keyframes": collect_keyframes,
+            }
+            streamed: dict[str, Any] | None = None
+            if on_event is not None:
+                streamed = await self._post_stream(
+                    "sync_and_exec_stream",
+                    req_payload,
+                    on_event=on_event,
+                    timeout=timeout_seconds + 60.0,
+                )
+            if streamed is None:
+                return await self._post(
+                    "sync_and_exec",
+                    req_payload,
+                    timeout=timeout_seconds + 60.0,
+                )
+            return streamed
+
+        try:
+            res = await _exec_in_container(cid)
+        except SandboxError as exc:
+            if container_id and self._is_missing_container(exc):
+                await _emit({"type": "stage", "stage": "creating_container", "image": resolved_img})
+                cid = await self.create_container(
+                    candidate_id, image=resolved_img, network_mode="offline"
+                )
+                res = await _exec_in_container(cid)
+            else:
+                raise
         if res.get("verified_digest") != bundle.manifest.digest:
             raise SandboxError("Verified container digest did not match packed candidate digest.")
 
@@ -449,33 +475,46 @@ class SandboxClient:
         cid = container_id or await self.create_container(
             candidate_id, image=image, network_mode="offline", preview_port=port
         )
-        # Sync snapshot via a fast no-op command to guarantee preview serves exact candidate_digest.
-        await self._post(
-            "sync_and_exec",
-            {
-                "container_id": cid,
-                "candidate_id": candidate_id,
-                "command": "true",
-                "tar_b64": base64.b64encode(bundle.archive).decode("ascii"),
-                "manifest": bundle.manifest.to_dict(),
-                "timeout_seconds": 15.0,
-                "preserve_caches": True,
-                "collect_keyframes": False,
-            },
-            timeout=45.0,
-        )
-        res = await self._post(
-            "preview_start",
-            {
-                "container_id": cid,
-                "candidate_id": candidate_id,
-                "command": command,
-                "port": port,
-                "path": path,
-                "ready_timeout_seconds": ready_timeout_seconds,
-            },
-            timeout=ready_timeout_seconds + 25.0,
-        )
+
+        async def _sync_and_launch(target_cid: str) -> dict[str, Any]:
+            # Sync snapshot via a fast no-op command to guarantee preview serves exact candidate_digest.
+            await self._post(
+                "sync_and_exec",
+                {
+                    "container_id": target_cid,
+                    "candidate_id": candidate_id,
+                    "command": "true",
+                    "tar_b64": base64.b64encode(bundle.archive).decode("ascii"),
+                    "manifest": bundle.manifest.to_dict(),
+                    "timeout_seconds": 15.0,
+                    "preserve_caches": True,
+                    "collect_keyframes": False,
+                },
+                timeout=45.0,
+            )
+            return await self._post(
+                "preview_start",
+                {
+                    "container_id": target_cid,
+                    "candidate_id": candidate_id,
+                    "command": command,
+                    "port": port,
+                    "path": path,
+                    "ready_timeout_seconds": ready_timeout_seconds,
+                },
+                timeout=ready_timeout_seconds + 25.0,
+            )
+
+        try:
+            res = await _sync_and_launch(cid)
+        except SandboxError as exc:
+            if container_id and self._is_missing_container(exc):
+                cid = await self.create_container(
+                    candidate_id, image=image, network_mode="offline", preview_port=port
+                )
+                res = await _sync_and_launch(cid)
+            else:
+                raise
         return PreviewHandle(
             container_id=cid,
             host_port=int(res["host_port"]),
