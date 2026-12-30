@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
+from urllib.parse import urlencode
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from axiom.api import LOCAL_SESSION_COOKIE, _local_request, expected_local_token
 from axiom.config import Settings
 from axiom.diagnostics import build_report
 
@@ -104,9 +107,28 @@ def create_app(
             status_code=200 if ready else 503,
         )
 
-    @app.get("/diagnostics")
+    @app.get("/diagnostics", dependencies=[Depends(_local_request)])
     async def diagnostics() -> dict:
         return report
+
+    def _maybe_exchange_local_token(request: Request) -> Response | None:
+        expected = expected_local_token()
+        if not expected:
+            return None
+        provided = (request.query_params.get("token") or "").strip()
+        if provided and hmac.compare_digest(provided, expected):
+            kept = [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
+            target = f"/?{urlencode(kept)}" if kept else "/"
+            resp = RedirectResponse(url=target, status_code=303, headers=_FALLBACK_HEADERS)
+            resp.set_cookie(
+                key=LOCAL_SESSION_COOKIE,
+                value=expected,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+            return resp
+        return None
 
     if report["status"] == "ok":
         from axiom.api import register_api
@@ -119,7 +141,9 @@ def create_app(
             app.mount("/assets", StaticFiles(directory=assets_dir), name="ui-assets")
 
         @app.get("/")
-        async def workspace() -> FileResponse:
+        async def workspace(request: Request) -> Response:
+            if exchanged := _maybe_exchange_local_token(request):
+                return exchanged
             return FileResponse(
                 frontend_dir / "index.html",
                 headers=_FALLBACK_HEADERS,
@@ -139,7 +163,9 @@ def create_app(
     html = _fallback_html(title, subtitle, report)
 
     @app.get("/")
-    async def fallback_page() -> HTMLResponse:
+    async def fallback_page(request: Request) -> Response:
+        if exchanged := _maybe_exchange_local_token(request):
+            return exchanged
         return HTMLResponse(html, status_code=status_code, headers=_FALLBACK_HEADERS)
 
     return app

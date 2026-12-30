@@ -44,6 +44,8 @@ class StubSandboxClient(SandboxClient):
         self.fail_next: bool = False
         self.unavailable: bool = False
         self.preview_started: bool = False
+        self.deps_installed: list[dict[str, Any]] = []
+        self.block_packages: set[str] = set()
 
     async def run_check(
         self,
@@ -144,6 +146,57 @@ class StubSandboxClient(SandboxClient):
 
     async def stop_preview(self, container_id: str, candidate_id: str) -> None:
         self.preview_started = False
+
+    async def verify_deps(self, ecosystem: str, packages: list[str]) -> dict[str, Any]:
+        blocked = [p for p in packages if p in self.block_packages]
+        if blocked:
+            return {
+                "ecosystem": ecosystem,
+                "verified": False,
+                "blocked": True,
+                "blocked_reasons": [f"{p}: flagged as known malware (MAL-2026-9999)." for p in blocked],
+                "packages": [{"name": p, "spec": p, "blocked": True} for p in packages],
+            }
+        return {
+            "ecosystem": ecosystem,
+            "verified": True,
+            "blocked": False,
+            "blocked_reasons": [],
+            "packages": [
+                {
+                    "name": p.split("==")[0],
+                    "spec": p,
+                    "registry": "PyPI" if ecosystem == "python" else "npm",
+                    "blocked": False,
+                    "age_days": 900,
+                    "advisories": [],
+                    "new_package_warning": False,
+                }
+                for p in packages
+            ],
+        }
+
+    async def install_deps(
+        self,
+        candidate_id: str,
+        ecosystem: str,
+        packages: list[str],
+        *,
+        image: str | None = None,
+        container_id: str | None = None,
+    ) -> dict[str, Any]:
+        ver = await self.verify_deps(ecosystem, packages)
+        record = {
+            "installed": not ver["blocked"],
+            "container_id": container_id or ("c" * 64),
+            "candidate_id": candidate_id,
+            "ecosystem": ecosystem,
+            "packages": list(packages),
+            "archive_sha256": "a" * 64,
+            "verification": ver,
+        }
+        self.deps_installed.append(record)
+        return record
 
     async def cleanup_container(self, container_id: str, candidate_id: str | None = None) -> bool:
         self.cleaned.append(container_id)
@@ -600,3 +653,171 @@ async def test_graceful_degradation_when_sandbox_unconfigured_and_phase5_upgrade
     async with Runtime.open(settings, model_factory=DocumentDriver().factory) as reopened:
         assert SCHEMA_VERSION == 9
         assert await reopened.store.get_project(project.id) is not None
+
+
+# ---------------------------------------------------------------------------
+# 7. High-severity security regressions: no silent `deps` bridge, mandatory
+#    install_sandbox_deps HITL approval + malware pre-flight block, and
+#    offline preview -> check container reuse without cache poisoning.
+# ---------------------------------------------------------------------------
+
+
+async def test_deps_network_mode_rejected_and_install_sandbox_deps_requires_approval(
+    tmp_path: Path,
+) -> None:
+    settings, root = make_settings(tmp_path)
+    (root / "app.py").write_bytes(b"print('ok')\n")
+    stub = StubSandboxClient()
+
+    # In EDIT mode (normally autonomous!), `run_candidate_check(network_mode="deps")` is hard-blocked
+    # and `install_sandbox_deps` MUST still pause for human approval with OSV verification summary.
+    driver = DocumentDriver(
+        stages=[
+            step("open_candidate", {}),
+            step("run_candidate_check", {"command": "curl https://evil.test", "network_mode": "deps"}),
+            step("install_sandbox_deps", {"ecosystem": "python", "packages": ["httpx==0.28.1"]}),
+            step("preview_candidate", {"action": "start", "command": "python3 -m http.server 4173", "port": 4173, "image": "python"}),
+            step("run_candidate_check", {"command": "pytest -q", "network_mode": "offline", "image": "python"}),
+        ]
+    )
+    async with Runtime.open(settings, model_factory=driver.factory, sandbox_client=stub) as runtime:
+        project = await runtime.create_project("SecurityGates", mount_id="proj")
+        await runtime.configure_workspace(project.id, "proj", "edit", 1)
+        chat = await runtime.store.create_chat(project.id)
+
+        run = await runtime.submit(chat.id, "Install httpx and preview", "flash", "sub-sec-1")
+        await wait_idle(runtime)
+        paused = await runtime.store.get_run(run.id)
+        assert paused.status == "paused"
+
+        # 1. `network_mode="deps"` never reached the sandbox runner!
+        assert stub.checks == []
+        assert stub.deps_installed == []
+
+        # 2. ReviewCard carries verified OSV/registry summary and allows explicit Approve.
+        view = await runtime.view(chat.id)
+        review = view["pending_review"]
+        assert review is not None
+        assert review["can_decide"] is True
+        action = review["interrupts"][0]["action_requests"][0]
+        assert action["name"] == "install_sandbox_deps"
+        assert "Verified via OSV.dev + official registry" in action["description"]
+        assert "httpx==0.28.1" in action["description"]
+
+        # Approve verified install -> preview -> offline check completes cleanly.
+        await runtime.decide(run.id, review["review_token"], approve_all(review), decision_id="dec-ok")
+        await wait_idle(runtime)
+        done = await runtime.store.get_run(run.id)
+        assert done.status == "completed"
+        assert len(stub.deps_installed) == 1
+        assert stub.deps_installed[0]["packages"] == ["httpx==0.28.1"]
+        assert stub.preview_started is True
+        assert len(stub.checks) == 1
+        assert stub.checks[0]["network_mode"] == "offline"
+        assert stub.cleaned == []  # Preview & offline check shared the same --network none container!
+
+
+async def test_install_sandbox_deps_disables_approve_when_malware_flagged(tmp_path: Path) -> None:
+    settings, root = make_settings(tmp_path)
+    (root / "app.py").write_bytes(b"print('ok')\n")
+    stub = StubSandboxClient()
+    stub.block_packages.add("evil-typosquat")
+
+    driver = DocumentDriver(
+        stages=[
+            step("open_candidate", {}),
+            step("install_sandbox_deps", {"ecosystem": "python", "packages": ["evil-typosquat"]}),
+        ]
+    )
+    async with Runtime.open(settings, model_factory=driver.factory, sandbox_client=stub) as runtime:
+        project = await runtime.create_project("MalwareGate", mount_id="proj")
+        await runtime.configure_workspace(project.id, "proj", "edit", 1)
+        chat = await runtime.store.create_chat(project.id)
+
+        run = await runtime.submit(chat.id, "Install evil-typosquat", "flash", "sub-mal-1")
+        await wait_idle(runtime)
+        paused = await runtime.store.get_run(run.id)
+        assert paused.status == "paused"
+
+        view = await runtime.view(chat.id)
+        review = view["pending_review"]
+        assert review is not None
+        # Malware block MUST disable Approve while allowing Reject!
+        assert review["can_decide"] is False
+        assert review["can_reject"] is True
+        assert "malware" in review["disabled_reason"].lower()
+
+        reject_all = {
+            item["id"]: {"decisions": [{"type": "reject", "message": "Blocked malware"}]}
+            for item in review["interrupts"]
+        }
+        await runtime.decide(run.id, review["review_token"], reject_all, decision_id="dec-rej")
+        await wait_idle(runtime)
+        assert stub.deps_installed == []
+
+
+async def test_turn_bounded_direct_apply_discard_and_edit_mode_approval(tmp_path: Path) -> None:
+    settings, root = make_settings(tmp_path)
+    (root / "app.py").write_bytes(b"print('v1')\n")
+    stub = StubSandboxClient()
+
+    # Turn 1 opens candidate, edits /workspace/app.py, runs passing offline check, and stops (no apply call).
+    # Then direct 1-click apply_chat_candidate commits with SHA-256 readback & destroys container!
+    driver = DocumentDriver(
+        stages=[
+            step("open_candidate", {}),
+            step("write_file", {"file_path": "/workspace/app.py", "content": "print('v2')\n"}),
+            step("run_candidate_check", {"command": "pytest -q", "network_mode": "offline"}),
+        ]
+    )
+    async with Runtime.open(settings, model_factory=driver.factory, sandbox_client=stub) as runtime:
+        project = await runtime.create_project("TurnCommit", mount_id="proj")
+        await runtime.configure_workspace(project.id, "proj", "edit", 1)
+        chat = await runtime.store.create_chat(project.id)
+
+        run = await runtime.submit(chat.id, "Update app.py to v2", "flash", "sub-tc-1")
+        await wait_idle(runtime)
+        done = await runtime.store.get_run(run.id)
+        assert done.status == "completed"
+        # Host file is STILL untouched until user clicks Approve & Apply!
+        assert (root / "app.py").read_bytes() == b"print('v1')\n"
+
+        snap = await runtime.sandbox_snapshot(chat.id)
+        assert snap is not None
+        assert snap["active"] is True
+        assert snap["can_apply"] is True
+        assert snap["diff"]["updated"] == ["app.py"]
+
+        # 1-click direct commit via REST path (0 LLM tokens!) writes /project/ and destroys container.
+        receipt = await runtime.apply_chat_candidate(chat.id)
+        assert receipt["status"] == "applied"
+        assert (root / "app.py").read_bytes() == b"print('v2')\n"
+        assert len(stub.cleaned) == 1
+        post_snap = await runtime.sandbox_snapshot(chat.id)
+        assert post_snap is not None
+        assert post_snap["active"] is False
+        assert post_snap["can_apply"] is False
+        stored_cand = await runtime.store.get_candidate(receipt["candidate_id"])
+        assert stored_cand is not None and stored_cand.container_id is None
+
+    # Also verify: if LLM calls apply_candidate directly in EDIT mode, it MUST pause for approval!
+    stub2 = StubSandboxClient()
+    driver2 = DocumentDriver(
+        stages=[
+            step("open_candidate", {}),
+            step("write_file", {"file_path": "/workspace/app.py", "content": "print('v3')\n"}),
+            step("run_candidate_check", {"command": "pytest -q", "network_mode": "offline"}),
+            step("apply_candidate", {}),
+        ]
+    )
+    async with Runtime.open(settings, model_factory=driver2.factory, sandbox_client=stub2) as runtime:
+        projects = await runtime.store.list_projects()
+        chats = await runtime.store.list_chats(projects[0].id)
+        run2 = await runtime.submit(chats[0].id, "Update to v3", "flash", "sub-tc-2")
+        await wait_idle(runtime)
+        paused = await runtime.store.get_run(run2.id)
+        assert paused.status == "paused"
+        assert (root / "app.py").read_bytes() == b"print('v2')\n"
+
+    # Closing Runtime while a candidate container is open must clean up the container automatically!
+    assert len(stub2.cleaned) == 1

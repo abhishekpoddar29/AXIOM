@@ -2058,3 +2058,61 @@ h1, h2, h3, p { margin-top: 0; }
   font-size: 12px;
   font-weight: 600;
 }
+
+.candidate-commit-card {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: linear-gradient(160deg, rgba(16, 28, 36, 0.88), rgba(9, 15, 20, 0.94));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.candidate-commit-card.is-compact {
+  margin-top: 0;
+  padding: 10px 12px;
+}
+.candidate-commit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.candidate-commit-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: #e6f4fb;
+}
+.candidate-commit-files {
+  margin: 0;
+  max-height: 150px;
+  overflow: auto;
+}
+.candidate-commit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.candidate-apply-btn,
+.candidate-discard-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.candidate-discard-btn {
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  background: rgba(248, 113, 113, 0.08);
+  color: #fecaca;
+}
+.candidate-discard-btn:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.16);
+}

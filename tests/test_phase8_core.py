@@ -343,3 +343,40 @@ def test_ui_byok_save_routes_direct_and_clear_restores_hosted(
         assert cleared["byok_configured"] is False
         assert cleared["mode"] == "hosted"
 
+
+def test_local_session_token_gates_api_and_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = _write_config(tmp_path)
+    secret = "local-session-secret-token-0123456789"
+    monkeypatch.setenv("AXIOM_LOCAL_TOKEN", secret)
+    settings = load_settings(
+        cfg,
+        environ={
+            "AXIOM_DATA_DIR": str(tmp_path / "data"),
+            "DEEPSEEK_API_KEY": "sk-test-local-token",
+        },
+    )
+    app = create_app(settings)
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        # Healthz stays open for Docker healthcheck; API & /diagnostics require local auth!
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/api/v1/workspace").status_code == 401
+        assert client.get("/diagnostics").status_code == 401
+
+        # Token exchange on /?token=... redirects cleanly and sets HttpOnly SameSite=Strict cookie.
+        exchange = client.get(f"/?token={secret}", follow_redirects=False)
+        assert exchange.status_code == 303
+        assert exchange.headers["location"] == "/"
+        set_cookie = exchange.headers.get("set-cookie", "").lower()
+        assert "axiom_session=" in set_cookie
+        assert "httponly" in set_cookie
+        assert "samesite=strict" in set_cookie
+
+        # Subsequent requests using the cookie succeed cleanly.
+        assert client.get("/api/v1/workspace").status_code == 200
+        assert client.get("/diagnostics").status_code == 200
+
+        # Non-local host header is still rejected on /diagnostics.
+        assert client.get("/diagnostics", headers={"Host": "evil.example:7860"}).status_code == 403
+

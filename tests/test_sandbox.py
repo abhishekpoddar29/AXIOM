@@ -18,12 +18,15 @@ from aiohttp import web
 
 from axiom.sandbox import SandboxClient, SandboxUnavailableError
 from axiom.sandbox_runner import (
+    _PY_STDIO_RELAY,
     CANDIDATE_LABEL,
     MANAGED_LABEL,
     DockerCLI,
     ProcessResult,
+    RunnerError,
     SandboxRunner,
     create_app,
+    parse_and_validate_packages,
 )
 from axiom.snapshot import (
     SnapshotError,
@@ -149,6 +152,7 @@ class FakeDockerCLI(DockerCLI):
         super().__init__(binary="docker")
         self.calls: list[tuple[str, ...]] = []
         self.containers: dict[str, dict[str, Any]] = {}
+        self._next_cid: int = 0
         self.post_export_tar: bytes = b""
         self.keyframes_tar: bytes = b""
         self.exec_exit_code: int = 0
@@ -178,7 +182,8 @@ class FakeDockerCLI(DockerCLI):
             return ProcessResult(1, b"", b"No such image")
 
         if cmd == ("container", "create"):
-            cid = hashlib.sha256(f"cid-{len(self.containers)}".encode()).hexdigest()
+            cid = hashlib.sha256(f"cid-{self._next_cid}".encode()).hexdigest()
+            self._next_cid += 1
             labels: dict[str, str] = {}
             for i, arg in enumerate(arguments):
                 if arg == "--label" and i + 1 < len(arguments):
@@ -203,19 +208,26 @@ class FakeDockerCLI(DockerCLI):
             return ProcessResult(0, cid.encode(), b"")
 
         if cmd == ("container", "exec"):
+            # Handle 2-phase deps fetcher container commands cleanly.
+            if "--workdir" in arguments and "/deps" in arguments:
+                if "tar" in arguments and "-cf" in arguments:
+                    return ProcessResult(0, b"DEPS_TAR_BYTES", b"")
+                return ProcessResult(0, b"downloaded wheels\n", b"")
+            if "/tmp/axiom-deps" in " ".join(arguments):
+                return ProcessResult(0, b"installed offline\n", b"")
             # Identify which container & step is running.
-            if "-i" in arguments and "tar" in arguments and "-xf" in arguments:
+            if "-i" in arguments and "tar" in arguments and "-xf" in arguments and "/workspace" in arguments:
                 cid = arguments[arguments.index("/workspace") + 1]
                 self.containers[cid]["tar"] = input_data or b""
                 self.containers[cid]["ran_exec"] = False
                 return ProcessResult(0, b"", b"")
-            if "tar" in arguments and "-cf" in arguments and "/tmp/axiom-keyframes" not in " ".join(arguments):
+            if "tar" in arguments and "-cf" in arguments and "/workspace" in arguments and "/tmp/axiom-keyframes" not in " ".join(arguments):
                 cid = arguments[arguments.index("/workspace") + 1]
                 # Pre-exec export returns stored tar; post-exec returns post_export_tar if set.
                 if self.post_export_tar and self.containers[cid].get("ran_exec"):
                     return ProcessResult(0, self.post_export_tar, b"")
                 return ProcessResult(0, self.containers[cid]["tar"], b"")
-            if "/bin/sh" in arguments and "-lc" in arguments:
+            if "/bin/sh" in arguments and "-lc" in arguments and "/workspace" in arguments:
                 cid = arguments[arguments.index("/workspace") + 1]
                 self.containers[cid]["ran_exec"] = True
                 if on_chunk is not None and self.exec_stdout:
@@ -245,15 +257,219 @@ def test_runner_create_args_enforce_hardening_and_network_modes() -> None:
     assert "-v" not in offline_args and "--volume" not in offline_args and "--mount" not in offline_args
     assert not any("DEEPSEEK" in a or "TOKEN" in a for a in offline_args)
 
-    deps_args = runner.build_create_args(
-        candidate_id="cand-2", image="axiom-check-web", network_mode="deps"
-    )
-    assert deps_args[deps_args.index("--network") + 1] == "bridge"
+    # Source-bearing containers refuse `deps` network mode (must use 2-phase install_deps).
+    with pytest.raises(RunnerError) as exc_info:
+        runner.build_create_args(
+            candidate_id="cand-2", image="axiom-check-web", network_mode="deps"
+        )
+    assert exc_info.value.status_code == 403
 
+    # Even with preview_port, candidate container stays strictly `--network none` with NO --publish!
     preview_args = runner.build_create_args(
         candidate_id="cand-3", image="axiom-check-web", network_mode="offline", preview_port=4173
     )
-    assert "127.0.0.1:0:4173" in preview_args
+    assert preview_args[preview_args.index("--network") + 1] == "none"
+    assert "--publish" not in preview_args
+    assert "bridge" not in preview_args
+
+    # Throwaway deps downloader has ZERO /workspace/ mount and strict hardening.
+    fetch_args = runner.build_deps_fetch_args(candidate_id="cand-4", image="axiom-check-python")
+    assert fetch_args[fetch_args.index("--network") + 1] == "bridge"
+    assert "--read-only" in fetch_args
+    assert not any("/workspace" in a for a in fetch_args)
+    assert "io.axiom.role=deps-fetch" in fetch_args
+
+
+def test_parse_and_validate_packages_blocks_unsafe_specifiers() -> None:
+    assert parse_and_validate_packages("python", ["httpx==0.28.1", "pydantic>=2.0"]) == [
+        ("httpx", "httpx==0.28.1"),
+        ("pydantic", "pydantic>=2.0"),
+    ]
+    assert parse_and_validate_packages("node", ["@types/node@22.0.0", "zod"]) == [
+        ("@types/node", "@types/node@22.0.0"),
+        ("zod", "zod"),
+    ]
+    for bad in (
+        "--index-url=http://evil.test",
+        "-r",
+        "https://evil.test/pkg.whl",
+        "git+https://github.com/a/b",
+        "../secret",
+        "requests; curl evil.test",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(RunnerError):
+            parse_and_validate_packages("python", [bad])
+
+
+async def test_two_phase_verified_deps_bridge_and_malware_block() -> None:
+    fake = FakeDockerCLI()
+
+    async def fake_verifier(ecosystem: str, parsed: list[tuple[str, str]]) -> dict[str, Any]:
+        names = [n for n, _ in parsed]
+        if "evil-pkg" in names:
+            return {
+                "ecosystem": ecosystem,
+                "verified": False,
+                "blocked": True,
+                "blocked_reasons": ["evil-pkg: Blocked: flagged as known malware (MAL-2026-0001)."],
+                "packages": [{"name": "evil-pkg", "spec": "evil-pkg", "blocked": True}],
+            }
+        return {
+            "ecosystem": ecosystem,
+            "verified": True,
+            "blocked": False,
+            "blocked_reasons": [],
+            "packages": [
+                {"name": n, "spec": s, "registry": "PyPI", "blocked": False, "age_days": 500, "advisories": [], "new_package_warning": False}
+                for n, s in parsed
+            ],
+        }
+
+    runner = SandboxRunner(fake, package_verifier=fake_verifier)
+    created = await runner.create({"candidate_id": "cand-deps", "image": "axiom-check-python"})
+    cid = created["container_id"]
+
+    # 1. Malware package is blocked BEFORE any downloader container is created.
+    before_calls = len(fake.calls)
+    with pytest.raises(RunnerError) as blocked_exc:
+        await runner.install_deps(
+            {"container_id": cid, "candidate_id": "cand-deps", "ecosystem": "python", "packages": ["evil-pkg"]}
+        )
+    assert blocked_exc.value.status_code == 403
+    assert "malware" in str(blocked_exc.value).lower()
+    assert not any(c[:2] == ("container", "create") for c in fake.calls[before_calls:])
+
+    # 2. Verified package executes Phase 1 (no-source --only-binary download + rm -f) then Phase 2 (--no-index offline).
+    res = await runner.install_deps(
+        {"container_id": cid, "candidate_id": "cand-deps", "ecosystem": "python", "packages": ["httpx==0.28.1"]}
+    )
+    assert res["installed"] is True
+    assert res["verification"]["verified"] is True
+    assert len(res["archive_sha256"]) == 64
+    # Fetcher container was created with zero /workspace and immediately removed; only candidate remains.
+    assert list(fake.containers.keys()) == [cid]
+    assert any("pip" in c and "download" in c and "--only-binary=:all:" in c for c in fake.calls)
+    assert any("--no-index" in c and "--find-links" in c for c in fake.calls)
+
+    # 3. Host policy AXIOM_SANDBOX_ALLOW_DEPS=0 hard-blocks downloads.
+    locked = SandboxRunner(fake, allow_deps_fetch=False, package_verifier=fake_verifier)
+    with pytest.raises(RunnerError) as policy_exc:
+        await locked.install_deps(
+            {"container_id": cid, "candidate_id": "cand-deps", "ecosystem": "python", "packages": ["httpx"]}
+        )
+    assert policy_exc.value.status_code == 403
+
+
+async def test_offline_stdio_preview_tunnel_serves_html_with_strict_csp() -> None:
+    import asyncio
+    import sys
+
+    # Spin up a tiny local target HTTP server simulating the server inside `--network none`.
+    async def target_handler(request: web.Request) -> web.Response:
+        if request.path == "/app.js":
+            return web.Response(text="console.log('ok');", content_type="application/javascript")
+        return web.Response(text="<h1>Offline Preview OK</h1>", content_type="text/html")
+
+    target_app = web.Application()
+    target_app.router.add_get("/{tail:.*}", target_handler)
+    target_runner = web.AppRunner(target_app)
+    await target_runner.setup()
+    target_site = web.TCPSite(target_runner, "127.0.0.1", 0)
+    await target_site.start()
+    target_port = target_site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    async def local_relay_factory(_cid: str, port: int) -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            sys.executable, "-u", "-c", _PY_STDIO_RELAY, str(port),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    fake = FakeDockerCLI()
+    runner = SandboxRunner(fake, relay_factory=local_relay_factory)
+    cid = (await runner.create({"candidate_id": "cand-prev", "image": "axiom-check-web"}))["container_id"]
+    try:
+        started = await runner.preview_start(
+            {
+                "container_id": cid,
+                "candidate_id": "cand-prev",
+                "command": "python3 -m http.server",
+                "port": target_port,
+                "path": "/",
+                "ready_timeout_seconds": 5.0,
+            }
+        )
+        assert started["reachable"] is True
+        assert started["network_mode"] == "offline"
+
+        async with httpx.AsyncClient() as http:
+            html_resp = await http.get(started["host_url"])
+            assert html_resp.status_code == 200
+            assert "Offline Preview OK" in html_resp.text
+            assert "connect-src 'self'" in html_resp.headers["content-security-policy"]
+            assert html_resp.headers["x-content-type-options"] == "nosniff"
+
+            js_resp = await http.get(started["host_url"].rstrip("/") + "/app.js")
+            assert js_resp.status_code == 200
+            assert "console.log('ok');" in js_resp.text
+
+        await runner.preview_stop({"container_id": cid, "candidate_id": "cand-prev"})
+        assert cid not in runner._preview_proxies
+    finally:
+        await runner.close_all_previews()
+        await target_runner.cleanup()
+
+
+def test_unified_secret_exclusions_and_reparse_detection(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from axiom._fs_guard import is_protected_name, is_reparse_or_symlink
+    from axiom.snapshot import is_excluded
+
+    # Every modern secret / credential pattern must be blocked consistently by both guards.
+    for sensitive in (
+        ".env",
+        ".env.local",
+        ".envrc",
+        ".env_prod",
+        ".gnupg/secring.gpg",
+        ".codex/auth.json",
+        "infra/terraform.tfstate",
+        "infra/prod.tfvars",
+        ".kube/config",
+        "kubeconfig",
+        "secrets.yaml",
+        "cert.jks",
+        "deploy.ppk",
+    ):
+        assert is_excluded(sensitive) is True, f"snapshot missed {sensitive}"
+        assert any(is_protected_name(p) for p in sensitive.split("/"))
+
+    # Windows NTFS junction / reparse attribute (0x400) must be flagged as reparse point.
+    fake_junction = SimpleNamespace(st_mode=0o040755, st_file_attributes=0x400)
+    assert is_reparse_or_symlink(fake_junction) is True  # type: ignore[arg-type]
+
+
+async def test_runner_max_containers_eviction_and_idle_reaper() -> None:
+    fake = FakeDockerCLI()
+    runner = SandboxRunner(fake, max_containers=2, idle_ttl_seconds=60.0)
+    c1 = (await runner.create({"candidate_id": "cand-a", "image": "axiom-check-python"}))["container_id"]
+    c2 = (await runner.create({"candidate_id": "cand-b", "image": "axiom-check-python"}))["container_id"]
+    assert set(fake.containers) == {c1, c2}
+
+    # Creating a 3rd container evicts the oldest container (c1) cleanly.
+    c3 = (await runner.create({"candidate_id": "cand-c", "image": "axiom-check-python"}))["container_id"]
+    assert c1 not in fake.containers
+    assert set(fake.containers) == {c2, c3}
+
+    # Mark c2 as stale past TTL and verify idle reaper destroys it while preserving fresh c3.
+    runner._container_last_used[c2] -= 120.0
+    reaped = await runner.reap_idle_containers()
+    assert reaped == [c2]
+    assert c2 not in fake.containers
+    assert c3 in fake.containers
 
 
 async def test_runner_http_auth_ownership_and_sync_exec() -> None:

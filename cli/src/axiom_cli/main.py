@@ -153,13 +153,14 @@ def _cmd_up(args: argparse.Namespace, store: LocalStore) -> int:
 
     store.save_config({"port": port, "image_tag": tag})
     url = info["url"]
+    open_url = info.get("open_url") or url
     if not args.no_browser:
-        webbrowser.open(url)
+        webbrowser.open(open_url)
 
     sandbox_label = "[green]ready[/green]" if info["sidecars"].get("sandbox") else "[yellow]off[/yellow]"
     win_state = info["sidecars"].get("windows")
     lines = [
-        f"Workspace: [bold cyan]{url}[/bold cyan]",
+        f"Workspace: [bold cyan]{open_url if args.no_browser else url}[/bold cyan]",
         f"Mode:      [bold]{auth_mode.upper()}[/bold]  |  Image: [dim]{info['image']}[/dim]",
         f"Sandbox:   {sandbox_label}",
     ]

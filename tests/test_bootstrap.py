@@ -86,7 +86,7 @@ def test_health_and_diagnostics_never_expose_secret_values(tmp_path, monkeypatch
 
     monkeypatch.setenv("DEEPSEEK_API_KEY", "phase0-private-test-value")
     app = create_app(settings_for(tmp_path))
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         assert client.get("/healthz").status_code == 200
         assert client.get("/healthz").json()["phase"] == 7
         report = client.get("/diagnostics").json()
@@ -103,7 +103,7 @@ def test_unwritable_data_path_makes_readiness_fail(tmp_path):
     file_path = tmp_path / "not-a-directory"
     file_path.write_text("fixture", encoding="utf-8")
     app = create_app(replace(settings_for(tmp_path), data_dir=file_path))
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
         assert client.get("/healthz").status_code == 503
         assert client.get("/diagnostics").json()["checks"]["data_directory"]["status"] == "failed"
 

@@ -18,20 +18,31 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-_PROTECTED = {
-    ".git",
-    ".ssh",
-    ".aws",
-    ".azure",
-    ".gnupg",
-    ".codex",
-    "credentials",
-    "id_rsa",
-    "id_ed25519",
-    ".npmrc",
-    ".netrc",
-    ".pypirc",
-}
+_PROTECTED = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".ssh",
+        ".aws",
+        ".azure",
+        ".gnupg",
+        ".codex",
+        ".kube",
+        ".docker",
+        "kubeconfig",
+        "credentials",
+        "id_rsa",
+        "id_ed25519",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.json",
+    }
+)
+_PROTECTED_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx", ".jks", ".keystore", ".ppk", ".tfstate", ".tfvars")
 
 _BINARY_EXTENSIONS = frozenset(
     {
@@ -103,9 +114,24 @@ def _identity(info: os.stat_result) -> dict:
     return {"device": info.st_dev, "inode": info.st_ino, "platform": os.name}
 
 
+def is_reparse_or_symlink(info: os.stat_result) -> bool:
+    """Return True if lstat metadata describes a POSIX symlink or Windows junction/reparse point."""
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def is_protected_name(name: str) -> bool:
+    """Canonical secret/VCS filename policy shared across workspace guards and candidate snapshots."""
+    lowered = name.casefold()
+    return (
+        lowered in _PROTECTED
+        or lowered.startswith(".env")
+        or lowered.endswith(_PROTECTED_SUFFIXES)
+    )
+
+
 def _safe_info(path: Path, *, directory: bool = False) -> os.stat_result:
     info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    if is_reparse_or_symlink(info):
         raise WorkspaceError("Symlinks, junctions and reparse points are not project targets.")
     if directory and not stat.S_ISDIR(info.st_mode):
         raise WorkspaceError("The configured project root or parent is not a directory.")
@@ -128,14 +154,11 @@ def _relative(path: str, *, routed: bool = False) -> str:
         value = value[1:]
     parts = value.split("/")
     for part in parts:
-        lowered = part.casefold()
         if (
             part in {"", ".", ".."}
             or part.endswith((".", " "))
             or PureWindowsPath(part).is_reserved()
-            or lowered in _PROTECTED
-            or lowered.startswith(".env")
-            or lowered.endswith((".pem", ".key", ".pfx", ".p12", ".kdbx"))
+            or is_protected_name(part)
             or any(unicodedata.category(c).startswith("C") or c in ':*?<>|"~' for c in part)
         ):
             raise WorkspaceError("This project path is protected or ambiguous.")

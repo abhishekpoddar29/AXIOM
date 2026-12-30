@@ -12,6 +12,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { MessageContent } from "./MessageContent";
 import { ReviewCard } from "./ReviewCard";
+import { CandidateCommitCard } from "./SandboxDrawer";
 import { attachmentPath, chatPath, errorMessage, screenshotPath, send } from "./api";
 import type {
   Effect,
@@ -600,6 +601,13 @@ export function Conversation({
               onOpenAccount={onOpenAccount}
             />
           ))}
+          {sandbox && !snapshot.active_run_id && !snapshot.pending_review && (
+            <CandidateCommitCard
+              chatId={snapshot.chat.id}
+              sandbox={sandbox}
+              disabled={Boolean(snapshot.active_run_id)}
+            />
+          )}
         </div>
       )}
     </div>

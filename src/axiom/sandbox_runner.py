@@ -19,10 +19,15 @@ import ipaddress
 import json
 import os
 import re
+import struct
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +45,144 @@ IMAGE_LABEL = "io.axiom.image"
 KEYFRAMES_DIR = "/tmp/axiom-keyframes"
 MAX_KEYFRAMES = 12
 MAX_KEYFRAME_BYTES = 2 * 1024 * 1024
+MAX_DEPS_PACKAGES = 20
+MAX_DEPS_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_PREVIEW_REQ_BYTES = 8 * 1024 * 1024
+MAX_PREVIEW_RESP_BYTES = 16 * 1024 * 1024
 
 _BODY_TIMEOUT = 30.0
 _REQUEST_LIMIT = 36 * 1024 * 1024
 _RESPONSE_LIMIT = 36 * 1024 * 1024
 _CONTAINER_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
 _CANDIDATE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PY_PKG_RE = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?)"
+    r"(?:(==|>=|<=|~=|!=|>|<)([A-Za-z0-9._*+-]{1,64}))?$"
+)
+_NODE_PKG_RE = re.compile(
+    r"^((?:@[a-z0-9][a-z0-9._-]{0,63}/)?[a-z0-9][a-z0-9._-]{0,127})"
+    r"(?:@([0-9A-Za-z._^~-]{1,64}))?$"
+)
+_PREVIEW_CSP = (
+    "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
+    "img-src 'self' data: blob:; "
+    "style-src 'self' 'unsafe-inline' data:; "
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*"
+)
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+    }
+)
+# Compact stdlib framed HTTP-over-stdio relays executed inside `--network none` containers so
+# live previews connect strictly to the container's internal 127.0.0.1 loopback with zero eth0.
+_PY_STDIO_RELAY = r"""
+import base64, http.client, json, struct, sys
+port = int(sys.argv[1])
+rin, rout = sys.stdin.buffer, sys.stdout.buffer
+def read_exact(n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = rin.read(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+while True:
+    hdr = read_exact(4)
+    if not hdr:
+        break
+    length = struct.unpack('>I', hdr)[0]
+    raw = read_exact(length)
+    if raw is None:
+        break
+    try:
+        req = json.loads(raw.decode('utf-8'))
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        headers = {k: v for k, v in (req.get('headers') or {}).items() if k.lower() != 'host'}
+        headers['Host'] = f'127.0.0.1:{port}'
+        body = base64.b64decode(req.get('body_b64') or '')
+        conn.request(req.get('method', 'GET'), req.get('path', '/'), body=body if body else None, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read(16 * 1024 * 1024 + 1)
+        conn.close()
+        if len(data) > 16 * 1024 * 1024:
+            out = {'status': 502, 'reason': 'Response Too Large', 'headers': [['Content-Type', 'text/plain']], 'body_b64': base64.b64encode(b'Preview response exceeds 16 MiB.').decode('ascii')}
+        else:
+            out = {'status': resp.status, 'reason': resp.reason, 'headers': [[k, v] for k, v in resp.getheaders()], 'body_b64': base64.b64encode(data).decode('ascii')}
+    except Exception as exc:
+        out = {'error': f'{type(exc).__name__}: {exc}'}
+    encoded = json.dumps(out, separators=(',', ':')).encode('utf-8')
+    rout.write(struct.pack('>I', len(encoded)) + encoded)
+    rout.flush()
+""".strip()
+
+_NODE_STDIO_RELAY = r"""
+const http = require('http');
+const port = parseInt(process.argv[1], 10);
+let buf = Buffer.alloc(0);
+let processing = false;
+const queue = [];
+function send(obj) {
+  const data = Buffer.from(JSON.stringify(obj), 'utf8');
+  const hdr = Buffer.alloc(4);
+  hdr.writeUInt32BE(data.length, 0);
+  process.stdout.write(Buffer.concat([hdr, data]));
+}
+function handleNext() {
+  if (processing || queue.length === 0) return;
+  processing = true;
+  const raw = queue.shift();
+  let reqObj;
+  try { reqObj = JSON.parse(raw.toString('utf8')); }
+  catch (e) { send({ error: String(e) }); processing = false; handleNext(); return; }
+  const headers = {};
+  for (const [k, v] of Object.entries(reqObj.headers || {})) {
+    if (k.toLowerCase() !== 'host') headers[k] = v;
+  }
+  headers['Host'] = '127.0.0.1:' + port;
+  const body = reqObj.body_b64 ? Buffer.from(reqObj.body_b64, 'base64') : Buffer.alloc(0);
+  const req = http.request({ host: '127.0.0.1', port, method: reqObj.method || 'GET', path: reqObj.path || '/', headers, timeout: 10000 }, (res) => {
+    const chunks = [];
+    let total = 0;
+    res.on('data', (c) => { total += c.length; if (total <= 16 * 1024 * 1024 + 1) chunks.push(c); });
+    res.on('end', () => {
+      if (total > 16 * 1024 * 1024) {
+        send({ status: 502, reason: 'Response Too Large', headers: [['Content-Type', 'text/plain']], body_b64: Buffer.from('Preview response exceeds 16 MiB.').toString('base64') });
+      } else {
+        const hdrs = [];
+        for (let i = 0; i < res.rawHeaders.length; i += 2) hdrs.push([res.rawHeaders[i], res.rawHeaders[i + 1]]);
+        send({ status: res.statusCode || 200, reason: res.statusMessage || 'OK', headers: hdrs, body_b64: Buffer.concat(chunks).toString('base64') });
+      }
+      processing = false; handleNext();
+    });
+  });
+  req.on('error', (e) => { send({ error: String(e) }); processing = false; handleNext(); });
+  req.on('timeout', () => { req.destroy(new Error('timeout')); });
+  if (body.length) req.write(body);
+  req.end();
+}
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (buf.length >= 4) {
+    const len = buf.readUInt32BE(0);
+    if (buf.length < 4 + len) break;
+    queue.push(buf.subarray(4, 4 + len));
+    buf = buf.subarray(4 + len);
+    handleNext();
+  }
+});
+""".strip()
 _CONTROL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[^\x09\x0a\x0d\x20-\x7e\u00a0-\uffff]")
 _SAFE_ENV_KEYS = frozenset(
     {
@@ -119,11 +256,395 @@ def _clean_text(raw: bytes, limit: int = 64_000) -> str:
     return _CONTROL_RE.sub("?", text)
 
 
+def parse_and_validate_packages(ecosystem: str, packages: list[str]) -> list[tuple[str, str]]:
+    """Strictly validate registry package specifiers; reject URLs, flags, paths, and shell chars."""
+    eco = str(ecosystem or "").strip().lower()
+    if eco not in {"python", "node"}:
+        raise RunnerError("ecosystem must be 'python' or 'node'.", status_code=422)
+    if not isinstance(packages, list) or not (1 <= len(packages) <= MAX_DEPS_PACKAGES):
+        raise RunnerError(
+            f"Provide between 1 and {MAX_DEPS_PACKAGES} package specifiers.", status_code=422
+        )
+    pattern = _PY_PKG_RE if eco == "python" else _NODE_PKG_RE
+    parsed: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in packages:
+        if not isinstance(raw, str):
+            raise RunnerError("Every package specifier must be a string.", status_code=422)
+        spec = raw.strip()
+        if not spec or spec.startswith("-") or ".." in spec or "://" in spec or "\\" in spec:
+            raise RunnerError(
+                f"Rejected unsafe package specifier {raw!r}: only official registry names/versions are allowed.",
+                status_code=422,
+            )
+        match = pattern.fullmatch(spec)
+        if not match:
+            raise RunnerError(
+                f"Invalid {eco} package specifier {raw!r}. Direct URLs, git refs, local paths, and flags are blocked.",
+                status_code=422,
+            )
+        name = match.group(1)
+        norm = name.lower()
+        if norm not in seen:
+            seen.add(norm)
+            parsed.append((name, spec))
+    return parsed
+
+
+def _http_json(url: str, *, payload: dict[str, Any] | None = None, timeout: float = 6.0) -> tuple[int, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"User-Agent": "AXIOM-Sandbox-Verifier/0.1", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+            return resp.status, json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+
+
+def _parse_iso_age_days(raw_ts: str | None) -> int | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0, (datetime.now(UTC) - dt).days)
+    except ValueError:
+        return None
+
+
+def verify_packages_online(
+    ecosystem: str, parsed: list[tuple[str, str]], *, timeout: float = 6.0
+) -> dict[str, Any]:
+    """Verify packages against OSV.dev malware/CVE advisories and official PyPI/npm metadata."""
+    osv_eco = "PyPI" if ecosystem == "python" else "npm"
+    results: list[dict[str, Any]] = []
+    blocked_reasons: list[str] = []
+
+    # 1. Batch query OSV.dev (OpenSSF malware MAL-* advisories + CVEs).
+    osv_map: list[list[str]] = [[] for _ in parsed]
+    try:
+        osv_status, osv_body = _http_json(
+            "https://api.osv.dev/v1/querybatch",
+            payload={
+                "queries": [
+                    {"package": {"name": name, "ecosystem": osv_eco}} for name, _ in parsed
+                ]
+            },
+            timeout=timeout,
+        )
+        if osv_status != 200 or not isinstance(osv_body, dict):
+            raise RuntimeError(f"OSV returned HTTP {osv_status}")
+        raw_results = osv_body.get("results") or []
+        for idx, entry in enumerate(raw_results[: len(parsed)]):
+            vulns = entry.get("vulns") if isinstance(entry, dict) else None
+            if isinstance(vulns, list):
+                osv_map[idx] = [
+                    str(v.get("id")) for v in vulns if isinstance(v, dict) and v.get("id")
+                ]
+    except Exception as exc:
+        msg = f"Package malware/CVE check via OSV.dev failed ({type(exc).__name__}); refusing unverified download."
+        return {
+            "ecosystem": ecosystem,
+            "verified": False,
+            "blocked": True,
+            "blocked_reasons": [msg],
+            "packages": [
+                {"name": name, "spec": spec, "blocked": True, "reason": msg}
+                for name, spec in parsed
+            ],
+        }
+
+    # 2. Check official registry existence and age per package.
+    for idx, (name, spec) in enumerate(parsed):
+        ids = osv_map[idx]
+        malware_ids = [vid for vid in ids if vid.upper().startswith("MAL-")]
+        advisories = [vid for vid in ids if not vid.upper().startswith("MAL-")][:5]
+        pkg_blocked = False
+        pkg_reason = ""
+        age_days: int | None = None
+        new_pkg_warning = False
+
+        if malware_ids:
+            pkg_blocked = True
+            pkg_reason = f"Blocked: flagged as known malware by OpenSSF/OSV ({', '.join(malware_ids[:3])})."
+            blocked_reasons.append(f"{name}: {pkg_reason}")
+        else:
+            quoted = urllib.parse.quote(name, safe="@/")
+            reg_url = (
+                f"https://pypi.org/pypi/{quoted}/json"
+                if ecosystem == "python"
+                else f"https://registry.npmjs.org/{quoted}"
+            )
+            try:
+                reg_status, reg_body = _http_json(reg_url, timeout=timeout)
+                if reg_status == 404 or not isinstance(reg_body, dict):
+                    pkg_blocked = True
+                    pkg_reason = f"Package {name!r} does not exist on the official {osv_eco} registry."
+                    blocked_reasons.append(f"{name}: {pkg_reason}")
+                else:
+                    if ecosystem == "python":
+                        timestamps = [
+                            f.get("upload_time_iso_8601")
+                            for rel_files in (reg_body.get("releases") or {}).values()
+                            if isinstance(rel_files, list)
+                            for f in rel_files
+                            if isinstance(f, dict) and f.get("upload_time_iso_8601")
+                        ]
+                        earliest = min(timestamps) if timestamps else None
+                        age_days = _parse_iso_age_days(earliest)
+                    else:
+                        created = (reg_body.get("time") or {}).get("created")
+                        age_days = _parse_iso_age_days(created)
+                    if age_days is not None and age_days < 14:
+                        new_pkg_warning = True
+            except Exception as exc:
+                pkg_blocked = True
+                pkg_reason = f"Official {osv_eco} registry verification failed ({type(exc).__name__})."
+                blocked_reasons.append(f"{name}: {pkg_reason}")
+
+        results.append(
+            {
+                "name": name,
+                "spec": spec,
+                "registry": osv_eco,
+                "blocked": pkg_blocked,
+                "reason": pkg_reason or None,
+                "malware_ids": malware_ids[:3],
+                "advisories": advisories,
+                "age_days": age_days,
+                "new_package_warning": new_pkg_warning,
+            }
+        )
+
+    return {
+        "ecosystem": ecosystem,
+        "verified": not blocked_reasons,
+        "blocked": bool(blocked_reasons),
+        "blocked_reasons": blocked_reasons,
+        "packages": results,
+    }
+
+
+class _PreviewProxy:
+    """Host loopback HTTP server tunneling into a `--network none` container over stdio."""
+
+    def __init__(
+        self,
+        *,
+        open_relay: Callable[[], Awaitable[asyncio.subprocess.Process]],
+        preview_port: int,
+    ) -> None:
+        self._open_relay = open_relay
+        self._preview_port = preview_port
+        self._server: asyncio.AbstractServer | None = None
+        self._relay: asyncio.subprocess.Process | None = None
+        self._lock = asyncio.Lock()
+        self.host_port: int = 0
+
+    async def start(self) -> int:
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        sock = self._server.sockets[0]
+        self.host_port = int(sock.getsockname()[1])
+        return self.host_port
+
+    async def _ensure_relay(self) -> asyncio.subprocess.Process:
+        if self._relay is None or self._relay.returncode is not None:
+            self._relay = await self._open_relay()
+        return self._relay
+
+    async def _reset_relay(self) -> None:
+        proc = self._relay
+        self._relay = None
+        if proc is not None:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+    async def forward(
+        self, method: str, path: str, headers: dict[str, str], body: bytes
+    ) -> dict[str, Any]:
+        payload = json.dumps(
+            {
+                "method": method,
+                "path": path,
+                "headers": headers,
+                "body_b64": base64.b64encode(body).decode("ascii") if body else "",
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        frame = struct.pack(">I", len(payload)) + payload
+        async with self._lock:
+            last_err = "Preview tunnel closed."
+            for attempt in range(2):
+                proc = await self._ensure_relay()
+                if proc.stdin is None or proc.stdout is None:
+                    await self._reset_relay()
+                    continue
+                try:
+                    proc.stdin.write(frame)
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=5.0)
+                    hdr = await asyncio.wait_for(proc.stdout.readexactly(4), timeout=12.0)
+                    resp_len = struct.unpack(">I", hdr)[0]
+                    if resp_len > MAX_PREVIEW_RESP_BYTES * 2:
+                        await self._reset_relay()
+                        return {"error": "Preview relay frame exceeded limit."}
+                    raw = await asyncio.wait_for(proc.stdout.readexactly(resp_len), timeout=12.0)
+                    return json.loads(raw.decode("utf-8"))
+                except (asyncio.IncompleteReadError, BrokenPipeError, ConnectionResetError, TimeoutError, ValueError, OSError) as exc:
+                    last_err = f"{type(exc).__name__}"
+                    await self._reset_relay()
+                    if attempt == 0:
+                        continue
+            return {"error": last_err}
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, OSError):
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+            return
+        try:
+            lines = head[:-4].decode("latin-1").split("\r\n")
+            if not lines:
+                return
+            parts = lines[0].split(" ", 2)
+            if len(parts) < 2:
+                return
+            method, target_path = parts[0].upper(), parts[1]
+            req_headers: dict[str, str] = {}
+            content_length = 0
+            for line in lines[1:]:
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                kl = k.strip().lower()
+                val = v.strip()
+                if kl == "content-length":
+                    try:
+                        content_length = max(0, int(val))
+                    except ValueError:
+                        content_length = 0
+                if kl not in _HOP_BY_HOP_HEADERS:
+                    req_headers[k.strip()] = val
+            if content_length > MAX_PREVIEW_REQ_BYTES:
+                self._write_simple(writer, 413, "Payload Too Large", b"Preview request too large.")
+                await writer.drain()
+                return
+            req_body = (
+                await asyncio.wait_for(reader.readexactly(content_length), timeout=10.0)
+                if content_length > 0
+                else b""
+            )
+            res = await self.forward(method, target_path, req_headers, req_body)
+            if "error" in res:
+                self._write_simple(
+                    writer, 502, "Bad Gateway", f"Preview unreachable: {res['error']}".encode()
+                )
+                await writer.drain()
+                return
+            status = int(res.get("status", 200))
+            reason = str(res.get("reason", "OK")).replace("\r", "").replace("\n", "")
+            body_bytes = base64.b64decode(res.get("body_b64") or "")
+            out_headers: list[tuple[str, str]] = []
+            content_type = ""
+            has_nosniff = False
+            for pair in res.get("headers") or []:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    continue
+                hk, hv = str(pair[0]), str(pair[1]).replace("\r", "").replace("\n", "")
+                hl = hk.lower()
+                if hl in _HOP_BY_HOP_HEADERS or hl == "content-security-policy":
+                    continue
+                if hl == "content-type":
+                    content_type = hv.lower()
+                if hl == "x-content-type-options":
+                    has_nosniff = True
+                out_headers.append((hk, hv))
+            if not has_nosniff:
+                out_headers.append(("X-Content-Type-Options", "nosniff"))
+            if content_type.startswith("text/html"):
+                out_headers.append(("Content-Security-Policy", _PREVIEW_CSP))
+            out_headers.append(("Content-Length", str(len(body_bytes))))
+            out_headers.append(("Connection", "close"))
+            header_blob = "".join(f"{k}: {v}\r\n" for k, v in out_headers)
+            writer.write(f"HTTP/1.1 {status} {reason}\r\n{header_blob}\r\n".encode("latin-1"))
+            if method != "HEAD" and body_bytes:
+                writer.write(body_bytes)
+            await writer.drain()
+        except Exception:
+            with suppress(Exception):
+                self._write_simple(writer, 502, "Bad Gateway", b"Preview tunnel error.")
+                await writer.drain()
+        finally:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+
+    @staticmethod
+    def _write_simple(writer: asyncio.StreamWriter, status: int, reason: str, body: bytes) -> None:
+        writer.write(
+            (
+                f"HTTP/1.1 {status} {reason}\r\n"
+                "Content-Type: text/plain; charset=utf-8\r\n"
+                "X-Content-Type-Options: nosniff\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            + body
+        )
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            with suppress(Exception):
+                await self._server.wait_closed()
+            self._server = None
+        await self._reset_relay()
+
+
 class DockerCLI:
     """Bounded async Docker CLI transport; never invokes a host shell or leaks secrets."""
 
     def __init__(self, binary: str = "docker") -> None:
         self._binary = binary
+
+    def _safe_env(self) -> dict[str, str]:
+        return {key: value for key, value in os.environ.items() if key.upper() in _SAFE_ENV_KEYS}
+
+    async def open_exec_pipe(
+        self, container_id: str, *arguments: str
+    ) -> asyncio.subprocess.Process:
+        try:
+            return await asyncio.create_subprocess_exec(
+                self._binary,
+                "container",
+                "exec",
+                "-i",
+                "--workdir",
+                "/workspace",
+                container_id,
+                *arguments,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=self._safe_env(),
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+        except OSError as exc:
+            raise RunnerError(
+                f"Docker CLI unavailable: {type(exc).__name__}.", status_code=503
+            ) from exc
 
     async def run(
         self,
@@ -134,9 +655,7 @@ class DockerCLI:
         check: bool = True,
         on_chunk: Callable[[str, bytes], Awaitable[None]] | None = None,
     ) -> ProcessResult:
-        environment = {
-            key: value for key, value in os.environ.items() if key.upper() in _SAFE_ENV_KEYS
-        }
+        environment = self._safe_env()
         try:
             process = await asyncio.create_subprocess_exec(
                 self._binary,
@@ -255,6 +774,11 @@ class SandboxRunner:
         cpus_limit: str = "2",
         pids_limit: int = 256,
         user: str = "1000:1000",
+        allow_deps_fetch: bool | None = None,
+        package_verifier: Callable[[str, list[tuple[str, str]]], Awaitable[dict[str, Any]] | dict[str, Any]] | None = None,
+        relay_factory: Callable[[str, int], Awaitable[asyncio.subprocess.Process]] | None = None,
+        max_containers: int = 8,
+        idle_ttl_seconds: float = 1800.0,
     ) -> None:
         self._cli = cli or DockerCLI()
         self._allowed_images = frozenset(allowed_images)
@@ -262,6 +786,16 @@ class SandboxRunner:
         self._cpus_limit = cpus_limit
         self._pids_limit = pids_limit
         self._user = user
+        if allow_deps_fetch is None:
+            env_flag = os.environ.get("AXIOM_SANDBOX_ALLOW_DEPS", "1").strip().lower()
+            allow_deps_fetch = env_flag not in {"0", "false", "no", "off"}
+        self._allow_deps_fetch = bool(allow_deps_fetch)
+        self._package_verifier = package_verifier
+        self._relay_factory = relay_factory
+        self._max_containers = max(1, int(max_containers))
+        self._idle_ttl_seconds = max(0.0, float(idle_ttl_seconds))
+        self._preview_proxies: dict[str, _PreviewProxy] = {}
+        self._container_last_used: dict[str, float] = {}
 
     def _validate_image(self, image: str) -> str:
         if not isinstance(image, str) or image not in self._allowed_images:
@@ -351,21 +885,25 @@ class SandboxRunner:
     ) -> list[str]:
         cid = self._validate_candidate_id(candidate_id)
         img = self._validate_image(image)
-        if network_mode not in {"offline", "deps"}:
-            raise RunnerError("network_mode must be 'offline' or 'deps'.", status_code=422)
+        if network_mode != "offline":
+            raise RunnerError(
+                "Source-bearing candidate containers are strictly offline (--network none). "
+                "Use install_deps for verified 2-phase dependency installation.",
+                status_code=403,
+            )
         if preview_port is not None and not (1024 <= preview_port <= 65535):
             raise RunnerError("preview_port must be between 1024 and 65535.", status_code=422)
 
         uid, gid = self._user.split(":", 1)
-        # Preview requires bridge networking so 127.0.0.1:0:<port> can publish to host loopback.
-        docker_net = "bridge" if (network_mode == "deps" or preview_port is not None) else "none"
+        # Candidate containers holding /workspace/ source code ALWAYS run with --network none;
+        # live previews tunnel over a host stdio loopback relay instead of opening bridge egress.
         args = [
             "container",
             "create",
             "--pull",
             "never",
             "--network",
-            docker_net,
+            "none",
             "--read-only",
             "--cap-drop",
             "ALL",
@@ -410,13 +948,257 @@ class SandboxRunner:
             f"{CANDIDATE_LABEL}={cid}",
             "--label",
             f"{IMAGE_LABEL}={img}",
+            "--entrypoint",
+            "sleep",
+            img,
+            "infinity",
         ]
-        if preview_port is not None:
-            args.extend(("--publish", f"127.0.0.1:0:{preview_port}"))
-        args.extend(("--entrypoint", "sleep", img, "infinity"))
         return args
 
+    def build_deps_fetch_args(self, *, candidate_id: str, image: str) -> list[str]:
+        """Build a throwaway no-source downloader container (ZERO /workspace/ files mounted)."""
+        cid = self._validate_candidate_id(candidate_id)
+        img = self._validate_image(image)
+        uid, gid = self._user.split(":", 1)
+        return [
+            "container",
+            "create",
+            "--pull",
+            "never",
+            "--network",
+            "bridge",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges=true",
+            "--user",
+            self._user,
+            "--memory",
+            "512m",
+            "--memory-swap",
+            "512m",
+            "--cpus",
+            "1",
+            "--pids-limit",
+            "128",
+            "--ipc",
+            "private",
+            "--init",
+            "--restart",
+            "no",
+            "--tmpfs",
+            f"/deps:rw,nosuid,nodev,noexec,size=256m,uid={uid},gid={gid},mode=0700",
+            "--tmpfs",
+            f"/tmp:rw,nosuid,nodev,noexec,size=128m,uid={uid},gid={gid},mode=0700",
+            "--workdir",
+            "/deps",
+            "--env",
+            "HOME=/tmp",
+            "--env",
+            "CI=1",
+            "--env",
+            "PIP_DISABLE_PIP_VERSION_CHECK=1",
+            "--label",
+            f"{MANAGED_LABEL}=true",
+            "--label",
+            f"{CANDIDATE_LABEL}={cid}",
+            "--label",
+            f"{IMAGE_LABEL}={img}",
+            "--label",
+            "io.axiom.role=deps-fetch",
+            "--entrypoint",
+            "sleep",
+            img,
+            "infinity",
+        ]
+
+    async def _run_package_verification(
+        self, ecosystem: str, parsed: list[tuple[str, str]]
+    ) -> dict[str, Any]:
+        if self._package_verifier is not None:
+            res = self._package_verifier(ecosystem, parsed)
+            if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                return await res
+            return res
+        return await asyncio.to_thread(verify_packages_online, ecosystem, parsed)
+
+    async def verify_deps(self, body: dict[str, Any]) -> dict[str, Any]:
+        ecosystem = str(body.get("ecosystem", "")).strip().lower()
+        packages = body.get("packages")
+        parsed = parse_and_validate_packages(ecosystem, packages if isinstance(packages, list) else [])
+        if not self._allow_deps_fetch:
+            return {
+                "ecosystem": ecosystem,
+                "verified": False,
+                "blocked": True,
+                "blocked_reasons": [
+                    "Sandbox dependency downloads are disabled by host policy (AXIOM_SANDBOX_ALLOW_DEPS=0)."
+                ],
+                "packages": [
+                    {"name": n, "spec": s, "blocked": True, "reason": "Disabled by host policy."}
+                    for n, s in parsed
+                ],
+            }
+        return await self._run_package_verification(ecosystem, parsed)
+
+    async def install_deps(self, body: dict[str, Any]) -> dict[str, Any]:
+        """2-Phase Air-Gapped Dependency Bridge: verify & fetch without source code, install offline."""
+        if not self._allow_deps_fetch:
+            raise RunnerError(
+                "Sandbox dependency downloads are disabled by host policy (AXIOM_SANDBOX_ALLOW_DEPS=0).",
+                status_code=403,
+            )
+        container_id = self._validate_container_id(str(body.get("container_id", "")))
+        candidate_id = self._validate_candidate_id(str(body.get("candidate_id", "")))
+        ecosystem = str(body.get("ecosystem", "")).strip().lower()
+        packages = body.get("packages")
+        parsed = parse_and_validate_packages(ecosystem, packages if isinstance(packages, list) else [])
+        specs = [spec for _, spec in parsed]
+
+        info = await self._verify_owned(container_id, candidate_id)
+        image = str(((info.get("Config") or {}).get("Labels") or {}).get(IMAGE_LABEL) or "")
+        if not image:
+            image = "axiom-check-python" if ecosystem == "python" else "axiom-check-web"
+        image = self._validate_image(image)
+
+        # Gate: OSV.dev malware/CVE scan + official registry check before any download container starts.
+        verification = await self._run_package_verification(ecosystem, parsed)
+        if verification.get("blocked"):
+            reasons = "; ".join(verification.get("blocked_reasons") or ["Package verification failed."])
+            raise RunnerError(f"Dependency download blocked by verification gate: {reasons}", status_code=403)
+
+        # Phase 1: Throwaway no-source downloader container (ZERO /workspace/ files, NO install scripts).
+        fetch_args = self.build_deps_fetch_args(candidate_id=candidate_id, image=image)
+        res = await self._cli.run(*fetch_args, timeout=20.0)
+        fetch_cid = res.stdout.decode("ascii", "replace").strip()
+        if not _CONTAINER_ID_RE.fullmatch(fetch_cid):
+            raise RunnerError("Docker returned an invalid dependency fetcher container ID.", status_code=503)
+        try:
+            await self._cli.run("container", "start", fetch_cid, timeout=20.0)
+            if ecosystem == "python":
+                dl_res = await self._cli.run(
+                    "container", "exec", "--workdir", "/deps", fetch_cid,
+                    "pip", "download", "--only-binary=:all:", "--dest", "/deps", "--no-input", "--", *specs,
+                    timeout=180.0,
+                    output_limit=256 * 1024,
+                    check=False,
+                )
+            else:
+                dl_res = await self._cli.run(
+                    "container", "exec", "--workdir", "/deps", fetch_cid,
+                    "npm", "pack", "--pack-destination", "/deps", "--ignore-scripts", "--", *specs,
+                    timeout=180.0,
+                    output_limit=256 * 1024,
+                    check=False,
+                )
+            if dl_res.returncode != 0 or dl_res.timed_out:
+                detail = _clean_text(dl_res.stderr or dl_res.stdout, 1000).strip() or f"exit={dl_res.returncode}"
+                raise RunnerError(
+                    f"No-script artifact fetch failed for {ecosystem} packages ({detail}). "
+                    "Only pre-built binary wheels / tarballs without install scripts are permitted.",
+                    status_code=422,
+                )
+            tar_res = await self._cli.run(
+                "container", "exec", "--workdir", "/deps", fetch_cid,
+                "tar", "-cf", "-", ".",
+                timeout=30.0,
+                output_limit=MAX_DEPS_ARCHIVE_BYTES,
+            )
+            deps_tar = tar_res.stdout
+            archive_sha256 = hashlib.sha256(deps_tar).hexdigest()
+        finally:
+            with suppress(Exception):
+                await self._cli.run("container", "rm", "-f", fetch_cid, timeout=15.0, check=False)
+
+        # Phase 2: Stream verified artifacts into the `--network none` candidate container and install offline.
+        await self._cli.run(
+            "container", "exec", container_id, "/bin/sh", "-c",
+            "rm -rf /tmp/axiom-deps && mkdir -p /tmp/axiom-deps",
+            timeout=15.0,
+        )
+        await self._cli.run(
+            "container", "exec", "-i", container_id,
+            "tar", "-xf", "-", "-C", "/tmp/axiom-deps",
+            input_data=deps_tar,
+            timeout=30.0,
+        )
+        try:
+            if ecosystem == "python":
+                await self._cli.run(
+                    "container", "exec", "--workdir", "/workspace", container_id,
+                    "/bin/sh", "-c",
+                    "test -x /workspace/.venv/bin/pip || python3 -m venv /workspace/.venv",
+                    timeout=60.0,
+                )
+                inst_res = await self._cli.run(
+                    "container", "exec", "--workdir", "/workspace", container_id,
+                    "/workspace/.venv/bin/pip", "install", "--no-index",
+                    "--find-links", "/tmp/axiom-deps", "--no-input", "--", *specs,
+                    timeout=180.0,
+                    output_limit=256 * 1024,
+                    check=False,
+                )
+            else:
+                inst_res = await self._cli.run(
+                    "container", "exec", "--workdir", "/workspace", container_id,
+                    "/bin/sh", "-c",
+                    "mkdir -p /workspace/node_modules && "
+                    "npm install --offline --ignore-scripts --no-audit --no-fund --prefix /workspace /tmp/axiom-deps/*.tgz",
+                    timeout=180.0,
+                    output_limit=256 * 1024,
+                    check=False,
+                )
+        finally:
+            with suppress(Exception):
+                await self._cli.run(
+                    "container", "exec", container_id, "rm", "-rf", "/tmp/axiom-deps",
+                    timeout=15.0, check=False,
+                )
+
+        return {
+            "installed": inst_res.returncode == 0 and not inst_res.timed_out,
+            "container_id": container_id,
+            "candidate_id": candidate_id,
+            "ecosystem": ecosystem,
+            "packages": specs,
+            "archive_sha256": archive_sha256,
+            "verification": verification,
+            "exit_code": inst_res.returncode,
+            "stdout": _clean_text(inst_res.stdout, 8_000),
+            "stderr": _clean_text(inst_res.stderr, 8_000),
+        }
+
+    async def reap_idle_containers(self) -> list[str]:
+        """Remove tracked sandbox containers that have been idle longer than idle_ttl_seconds."""
+        if self._idle_ttl_seconds <= 0:
+            return []
+        now = time.monotonic()
+        reaped: list[str] = []
+        for cid, last_used in list(self._container_last_used.items()):
+            # Containers hosting an active Live Preview get 2x grace before reaping.
+            ttl = self._idle_ttl_seconds * (2.0 if cid in self._preview_proxies else 1.0)
+            if now - last_used >= ttl:
+                self._container_last_used.pop(cid, None)
+                proxy = self._preview_proxies.pop(cid, None)
+                if proxy is not None:
+                    await proxy.close()
+                with suppress(Exception):
+                    await self._cli.run("container", "rm", "-f", cid, timeout=15.0, check=False)
+                reaped.append(cid)
+        return reaped
+
     async def create(self, body: dict[str, Any]) -> dict[str, Any]:
+        await self.reap_idle_containers()
+        if len(self._container_last_used) >= self._max_containers:
+            # Evict the oldest idle container cleanly rather than leaking unbounded containers.
+            oldest = min(self._container_last_used, key=self._container_last_used.__getitem__)
+            self._container_last_used.pop(oldest, None)
+            proxy = self._preview_proxies.pop(oldest, None)
+            if proxy is not None:
+                await proxy.close()
+            with suppress(Exception):
+                await self._cli.run("container", "rm", "-f", oldest, timeout=15.0, check=False)
         candidate_id = self._validate_candidate_id(str(body.get("candidate_id", "")))
         image = self._validate_image(str(body.get("image", "")))
         network_mode = str(body.get("network_mode", "offline"))
@@ -441,6 +1223,7 @@ class SandboxRunner:
             with suppress(Exception):
                 await self._cli.run("container", "rm", "-f", container_id, timeout=15.0, check=False)
             raise
+        self._container_last_used[container_id] = time.monotonic()
         return {
             "container_id": container_id,
             "candidate_id": candidate_id,
@@ -481,6 +1264,7 @@ class SandboxRunner:
         collect_keyframes = bool(body.get("collect_keyframes", False))
 
         await self._verify_owned(container_id, candidate_id)
+        self._container_last_used[container_id] = time.monotonic()
         await _send({"type": "stage", "stage": "clearing", "container_id": container_id})
 
         # 1. Clear previous tracked files in /workspace (optionally preserving dependency caches)
@@ -702,20 +1486,10 @@ class SandboxRunner:
         preview_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
 
         await self._verify_owned(container_id, candidate_id)
-        port_res = await self._cli.run("container", "port", container_id, f"{port}/tcp", timeout=10.0)
-        mapping = port_res.stdout.decode("ascii", "replace").strip().splitlines()
-        host_port = None
-        for line in mapping:
-            match = re.search(r"127\.0\.0\.1:(\d+)$", line.strip())
-            if match:
-                host_port = int(match.group(1))
-                break
-        if host_port is None:
-            raise RunnerError(
-                f"Container does not expose loopback preview port {port}.", status_code=409
-            )
+        self._container_last_used[container_id] = time.monotonic()
 
-        # Stop any earlier preview process, then launch detached with PID file.
+        # Stop any earlier preview process & host tunnel, then launch detached with PID file
+        # inside the strictly `--network none` container.
         await self.preview_stop({"container_id": container_id, "candidate_id": candidate_id})
         await self._cli.run(
             "container", "exec", "-d", "--workdir", "/workspace", container_id,
@@ -726,34 +1500,34 @@ class SandboxRunner:
             timeout=10.0,
         )
 
-        # Real HTTP readiness probe: Docker Desktop accepts TCP on published ports even when
-        # the container server bound 127.0.0.1 instead of 0.0.0.0, then immediately closes.
+        async def _open_relay() -> asyncio.subprocess.Process:
+            if self._relay_factory is not None:
+                return await self._relay_factory(container_id, port)
+            return await self._cli.open_exec_pipe(
+                container_id,
+                "/bin/sh",
+                "-c",
+                'if command -v python3 >/dev/null 2>&1; then exec python3 -u -c "$1" "$3"; '
+                'else exec node -e "$2" "$3"; fi',
+                "_",
+                _PY_STDIO_RELAY,
+                _NODE_STDIO_RELAY,
+                str(port),
+            )
+
+        proxy = _PreviewProxy(open_relay=_open_relay, preview_port=port)
+        host_port = await proxy.start()
+        self._preview_proxies[container_id] = proxy
+
+        # Probe readiness through the stdio loopback tunnel until the server returns HTTP.
         ready_timeout = float(body.get("ready_timeout_seconds", 15.0))
         deadline = time.monotonic() + min(max(ready_timeout, 0.5), 45.0)
         reachable = False
-        probe_req = (
-            f"GET {preview_path} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{host_port}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("ascii")
         while time.monotonic() < deadline:
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection("127.0.0.1", host_port), timeout=0.8
-                )
-                try:
-                    writer.write(probe_req)
-                    await writer.drain()
-                    head = await asyncio.wait_for(reader.read(64), timeout=1.0)
-                finally:
-                    writer.close()
-                    with suppress(Exception):
-                        await writer.wait_closed()
-                if head.startswith(b"HTTP/1."):
-                    reachable = True
-                    break
-            except (OSError, TimeoutError):
-                pass
+            res = await proxy.forward("GET", preview_path, {}, b"")
+            if "error" not in res and isinstance(res.get("status"), int):
+                reachable = True
+                break
             await asyncio.sleep(0.3)
 
         suffix = "" if preview_path == "/" else preview_path
@@ -762,13 +1536,14 @@ class SandboxRunner:
             "host_port": host_port,
             "path": preview_path,
             "reachable": reachable,
+            "network_mode": "offline",
             "host_url": f"http://127.0.0.1:{host_port}{suffix}",
             "container_url": f"http://host.docker.internal:{host_port}{suffix}",
         }
         if not reachable:
             payload["hint"] = (
-                "Preview server did not return an HTTP response. Ensure it binds to 0.0.0.0 "
-                "inside the container (e.g. --host 0.0.0.0) and serves the requested path."
+                "Preview server did not return an HTTP response inside the offline container. "
+                f"Ensure it listens on port {port} (127.0.0.1 or 0.0.0.0) and serves {preview_path}."
             )
         return payload
 
@@ -778,6 +1553,9 @@ class SandboxRunner:
         if candidate_id is not None:
             candidate_id = self._validate_candidate_id(str(candidate_id))
         await self._verify_owned(container_id, candidate_id)
+        proxy = self._preview_proxies.pop(container_id, None)
+        if proxy is not None:
+            await proxy.close()
         await self._cli.run(
             "container", "exec", container_id, "/bin/sh", "-c",
             "if [ -f /tmp/axiom-preview.pid ]; then kill $(cat /tmp/axiom-preview.pid) 2>/dev/null || true; rm -f /tmp/axiom-preview.pid; fi",
@@ -791,6 +1569,10 @@ class SandboxRunner:
         candidate_id = body.get("candidate_id")
         if candidate_id is not None:
             candidate_id = self._validate_candidate_id(str(candidate_id))
+        self._container_last_used.pop(container_id, None)
+        proxy = self._preview_proxies.pop(container_id, None)
+        if proxy is not None:
+            await proxy.close()
         try:
             await self._verify_owned(container_id, candidate_id)
         except RunnerError as exc:
@@ -799,6 +1581,30 @@ class SandboxRunner:
             raise
         await self._cli.run("container", "rm", "-f", container_id, timeout=15.0)
         return {"removed": True, "container_id": container_id}
+
+    async def cleanup_all(self) -> dict[str, Any]:
+        """Remove all AXIOM-managed sandbox containers and close active preview tunnels."""
+        await self.close_all_previews()
+        self._container_last_used.clear()
+        res = await self._cli.run(
+            "ps", "-aq", "--filter", f"label={MANAGED_LABEL}=true",
+            timeout=15.0,
+            check=False,
+        )
+        ids = [
+            line.strip()
+            for line in res.stdout.decode("ascii", "replace").splitlines()
+            if _CONTAINER_ID_RE.fullmatch(line.strip())
+        ]
+        if ids:
+            await self._cli.run("container", "rm", "-f", *ids, timeout=20.0, check=False)
+        return {"removed_count": len(ids), "removed_ids": ids}
+
+    async def close_all_previews(self) -> None:
+        for cid in list(self._preview_proxies):
+            proxy = self._preview_proxies.pop(cid, None)
+            if proxy is not None:
+                await proxy.close()
 
 
 def _check_request(request: Request, expected: bytes) -> None:
@@ -836,7 +1642,15 @@ async def _read_json(request: Request) -> dict[str, Any]:
 def create_app(runner: SandboxRunner, token: str) -> FastAPI:
     """Create the loopback FastAPI app for the narrow AXIOM sandbox runner."""
     expected = _bearer(token)
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await runner.close_all_previews()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.post("/v1/sync_and_exec_stream")
     async def stream_exec(request: Request) -> StreamingResponse:
@@ -907,8 +1721,14 @@ def create_app(runner: SandboxRunner, token: str) -> FastAPI:
                 result = await runner.preview_start(body)
             elif action == "preview_stop":
                 result = await runner.preview_stop(body)
+            elif action == "verify_deps":
+                result = await runner.verify_deps(body)
+            elif action == "install_deps":
+                result = await runner.install_deps(body)
             elif action == "cleanup":
                 result = await runner.cleanup(body)
+            elif action == "cleanup_all":
+                result = await runner.cleanup_all()
             else:
                 raise HTTPException(404, f"Unknown sandbox runner action: {action}.")
         except RunnerError as exc:

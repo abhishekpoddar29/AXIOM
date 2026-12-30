@@ -796,7 +796,12 @@ export function App() {
       </main>
 
       {inspector === "sandbox" && (
-        <SandboxDrawer sandbox={sandbox} onClose={() => setInspector(null)} />
+        <SandboxDrawer
+          chatId={chatId}
+          sandbox={sandbox}
+          disabled={Boolean(snapshot?.active_run_id)}
+          onClose={() => setInspector(null)}
+        />
       )}
       {inspector === "memory" && (
         <MemoryDrawer

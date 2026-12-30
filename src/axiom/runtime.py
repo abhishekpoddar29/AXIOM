@@ -164,17 +164,21 @@ results actually observed and distinguish unavailable, failed and unknown outcom
 CODING_PROMPT = """
 For software builds and multi-file code changes in a writable project, use the private
 candidate workbench: open_candidate snapshots /project/ into /workspace/, edit files
-under /workspace/, run isolated Docker checks with run_candidate_check (Layer 1 logic/build
-checks first; on-demand Layer 2 Playwright GUI checks with keyframes ONLY when the project
-has GUI/web/interactive features to test — prefer page.clock.runFor(ms) over fastForward(ms)
-for requestAnimationFrame loops; collected keyframes are attached inline automatically for
-vision models without copying into /workspace/), optionally preview_candidate for Layer 3
-visual inspection, and apply_candidate only after the settled candidate digest passes checks.
+under /workspace/, run strictly offline (--network none) Docker checks with run_candidate_check
+(Layer 1 logic/build checks first; on-demand Layer 2 Playwright GUI checks with keyframes ONLY
+when the project has GUI/web/interactive features to test — prefer page.clock.runFor(ms) over
+fastForward(ms) for requestAnimationFrame loops; collected keyframes are attached inline
+automatically for vision models without copying into /workspace/), use install_sandbox_deps
+(which verifies packages against OSV.dev + official registries and installs offline after user
+approval) ONLY if a required third-party library is missing from the base image, optionally
+preview_candidate for offline Layer 3 visual inspection, and apply_candidate only after the
+settled candidate digest passes checks.
 Never use Windows-MCP for automated web or game GUI testing. Ordinary document saves still
 use save_document directly on /project/... without opening a candidate.
 """
 
-_EXTERNAL_REVIEW_TOOLS = {SUBMIT_PREVIEW, TYPE_NOTEPAD} | WINDOWS_REVIEW_TOOLS
+INSTALL_SANDBOX_DEPS = "install_sandbox_deps"
+_EXTERNAL_REVIEW_TOOLS = {SUBMIT_PREVIEW, TYPE_NOTEPAD, INSTALL_SANDBOX_DEPS} | WINDOWS_REVIEW_TOOLS
 
 ModelFactory = Callable[[dict[str, Any]], BaseChatModel]
 
@@ -991,6 +995,22 @@ class Runtime:
         except Exception:
             return {"created": [], "updated": [], "deleted": []}
 
+    async def _candidate_can_apply(self, cand, diff: dict[str, list[str]]) -> tuple[bool, str | None]:
+        if cand is None or cand.status != "open":
+            return False, None
+        diff_count = len(diff.get("created") or ()) + len(diff.get("updated") or ()) + len(diff.get("deleted") or ())
+        if diff_count == 0:
+            return False, None
+        cand_dir = self.workspace.candidate_dir(cand.id)
+        if not cand_dir.is_dir():
+            return False, None
+        settled = await asyncio.to_thread(build_manifest, cand_dir)
+        checks = await self.store.list_candidate_checks(cand.id, settled_digest=settled.digest)
+        passing = any(
+            c.passed and c.candidate_digest == c.settled_digest == settled.digest for c in checks
+        )
+        return passing, settled.digest
+
     async def sandbox_snapshot(self, chat_id: str) -> dict[str, Any] | None:
         chat = await self.store.get_chat(chat_id)
         if chat is None:
@@ -998,10 +1018,16 @@ class Runtime:
         live = self._sandbox_sessions.get(chat_id)
         if live is not None:
             result = copy.deepcopy(live)
+            can_apply = False
             if result.get("candidate_id") and result.get("status") in {"open", "running", "passed", "failed", "applying"}:
                 cand = await self.store.get_candidate(result["candidate_id"])
                 if cand is not None:
-                    result["diff"] = await self._compute_candidate_diff(cand)
+                    diff = await self._compute_candidate_diff(cand)
+                    result["diff"] = diff
+                    can_apply, settled_digest = await self._candidate_can_apply(cand, diff)
+                    if settled_digest:
+                        result["candidate_digest"] = settled_digest
+            result["can_apply"] = can_apply
             return result
         if not chat.project_id:
             return None
@@ -1029,6 +1055,8 @@ class Runtime:
         status = cand.status
         if status == "open" and latest is not None:
             status = "passed" if latest.passed else "failed"
+        diff = await self._compute_candidate_diff(cand)
+        can_apply, settled_digest = await self._candidate_can_apply(cand, diff)
         return {
             "candidate_id": cand.id,
             "status": status,
@@ -1040,15 +1068,16 @@ class Runtime:
             "layer": latest.layer if latest else None,
             "network_mode": latest.network_mode if latest else None,
             "command": latest.command if latest else None,
-            "candidate_digest": cand.candidate_digest,
+            "candidate_digest": settled_digest or cand.candidate_digest,
             "verified_digest": latest.settled_digest if latest and latest.passed else None,
+            "can_apply": can_apply,
             "file_count": len((cand.base_manifest or {}).get("files", {})),
             "archive_bytes": 0,
             "exit_code": latest.exit_code if latest else None,
             "duration_ms": latest.duration_ms if latest else None,
             "logs": latest.output_excerpt if latest else "",
             "frames": frames[-24:],
-            "diff": await self._compute_candidate_diff(cand),
+            "diff": diff,
             "preview": None,
             "checks": [
                 {
@@ -1067,6 +1096,104 @@ class Runtime:
             ],
             "updated_at": cand.updated_at,
         }
+
+    async def apply_chat_candidate(self, chat_id: str) -> dict[str, Any]:
+        """Directly commit a verified open candidate to /project/ and destroy its sandbox container."""
+        chat = await self.store.get_chat(chat_id)
+        if chat is None:
+            raise StorageError("Chat not found.")
+        if not chat.project_id:
+            raise WorkspaceError("Select a project before applying a candidate.")
+        runs = await self.store.list_runs(chat_id)
+        if any(r.status in {"queued", "running"} for r in runs):
+            raise ConflictError("Wait for the active run to finish before applying candidate changes.")
+        cand = await self.store.active_candidate(chat.project_id, chat.thread_id)
+        if cand is None:
+            raise WorkspaceError("No active candidate workspace to apply.")
+        target_run = next((r for r in reversed(runs) if r.project_id == chat.project_id), None)
+        if target_run is None:
+            raise WorkspaceError("No project run found for this candidate.")
+        self._sandbox_stage(
+            chat_id, "applying", status="applying", active=True, streaming=True
+        )
+        try:
+            receipt = await self.workspace.apply_candidate(
+                target_run,
+                f"direct-apply-{uuid4().hex[:12]}",
+                candidate_id=cand.id,
+                direct_user_commit=True,
+            )
+            cid = receipt.pop("container_id", None)
+            self._candidate_containers.pop(receipt["candidate_id"], None)
+            if cid and self.sandbox is not None:
+                try:
+                    await self.sandbox.cleanup_container(cid, receipt["candidate_id"])
+                except SandboxError:
+                    pass
+            self._sandbox_stage(
+                chat_id,
+                "applied",
+                status="applied",
+                active=False,
+                streaming=False,
+                detail=f"{len(receipt.get('applied_files', []))} written, {len(receipt.get('deleted_files', []))} deleted",
+                diff={"created": [], "updated": [], "deleted": []},
+                preview=None,
+                can_apply=False,
+            )
+            self._notify(chat_id)
+            return receipt
+        except (WorkspaceError, OSError) as exc:
+            self._sandbox_stage(
+                chat_id,
+                "failed",
+                status="failed",
+                active=True,
+                streaming=False,
+                detail=str(exc)[:140],
+            )
+            self._notify(chat_id)
+            raise
+
+    async def discard_chat_candidate(self, chat_id: str) -> dict[str, Any]:
+        """Directly discard an open candidate workspace and destroy its sandbox container."""
+        chat = await self.store.get_chat(chat_id)
+        if chat is None:
+            raise StorageError("Chat not found.")
+        if not chat.project_id:
+            raise WorkspaceError("Select a project first.")
+        runs = await self.store.list_runs(chat_id)
+        if any(r.status in {"queued", "running"} for r in runs):
+            raise ConflictError("Wait for the active run to finish before discarding candidate changes.")
+        cand = await self.store.active_candidate(chat.project_id, chat.thread_id)
+        if cand is None:
+            raise WorkspaceError("No active candidate workspace to discard.")
+        target_run = next((r for r in reversed(runs) if r.project_id == chat.project_id), None)
+        if target_run is None:
+            raise WorkspaceError("No project run found for this candidate.")
+        receipt = await self.workspace.discard_candidate(target_run, candidate_id=cand.id)
+        cid = receipt.get("container_id")
+        self._candidate_containers.pop(receipt["candidate_id"], None)
+        if cid and self.sandbox is not None:
+            try:
+                receipt["container_removed"] = await self.sandbox.cleanup_container(
+                    cid, receipt["candidate_id"]
+                )
+            except SandboxError:
+                receipt["container_removed"] = False
+        self._sandbox_stage(
+            chat_id,
+            "discarded",
+            status="discarded",
+            active=False,
+            streaming=False,
+            detail="Container & workspace cleaned up",
+            diff={"created": [], "updated": [], "deleted": []},
+            preview=None,
+            can_apply=False,
+        )
+        self._notify(chat_id)
+        return receipt
 
     def _candidate_tools(self, run: Run) -> list:
         """Five narrow Phase 6 candidate coding & 3-layer verification tools."""
@@ -1124,11 +1251,12 @@ class Runtime:
             timeout_seconds: int = 120,
             candidate_id: str | None = None,
         ) -> ToolMessage:
-            """Run a Layer 1 build/unit check or on-demand Layer 2 Playwright GUI check in Docker.
+            """Run a strictly offline (--network none) Layer 1 build/unit or Layer 2 Playwright check.
 
             Use layer='logic' (default) for compilation, linting and unit tests. Use layer='gui'
             with image='web' and collect_keyframes=True ONLY when the project has GUI/web/canvas
-            features to verify. Default network_mode='offline' enforces --network none.
+            features to verify. network_mode must remain 'offline'; use install_sandbox_deps if
+            verified third-party packages are needed.
             """
             if self.sandbox is None:
                 return ToolMessage(
@@ -1145,6 +1273,22 @@ class Runtime:
                     tool_call_id=runtime.tool_call_id,
                     status="error",
                 )
+            if str(network_mode).strip().lower() != "offline":
+                return ToolMessage(
+                    content=json.dumps(
+                        {
+                            "error": (
+                                "run_candidate_check is strictly offline (--network none). "
+                                "Call install_sandbox_deps to fetch verified registry packages "
+                                "through the 2-phase air-gapped dependency bridge."
+                            )
+                        }
+                    ),
+                    name="run_candidate_check",
+                    tool_call_id=runtime.tool_call_id,
+                    status="error",
+                )
+            network_mode = "offline"
             try:
                 cand = await self.workspace.require_active_candidate(run, candidate_id)
                 cand_dir = self.workspace.candidate_dir(cand.id)
@@ -1364,6 +1508,72 @@ class Runtime:
             )
 
         @tool
+        async def install_sandbox_deps(
+            runtime: ToolRuntime,
+            ecosystem: str,
+            packages: list[str],
+            candidate_id: str | None = None,
+        ) -> ToolMessage:
+            """Install verified Python (PyPI) or Node (npm) packages into the offline sandbox.
+
+            Packages are verified against OSV.dev malware/CVE advisories and official registries,
+            downloaded without install scripts in a no-source throwaway container, and installed
+            strictly offline inside the candidate's `--network none` container. Always requires
+            explicit user approval.
+            """
+            if self.sandbox is None:
+                return ToolMessage(
+                    content=json.dumps(
+                        {"unavailable": True, "error": "Sandbox runner is not configured."}
+                    ),
+                    name=INSTALL_SANDBOX_DEPS,
+                    tool_call_id=runtime.tool_call_id,
+                    status="error",
+                )
+            try:
+                eco = str(ecosystem or "").strip().lower()
+                if eco not in {"python", "node"}:
+                    raise WorkspaceError("ecosystem must be 'python' or 'node'.")
+                cand = await self.workspace.require_active_candidate(run, candidate_id)
+                resolved_img = self.sandbox.resolve_image("python" if eco == "python" else "web")
+                reuse_cid = cand.container_id
+                cached = self._candidate_containers.get(cand.id)
+                if reuse_cid and cached and (cached[1] != resolved_img or cached[2] != "offline"):
+                    try:
+                        await self.sandbox.cleanup_container(reuse_cid, cand.id)
+                    except SandboxError:
+                        pass
+                    reuse_cid = None
+                    self._candidate_containers.pop(cand.id, None)
+                res = await self.sandbox.install_deps(
+                    cand.id,
+                    eco,
+                    packages,
+                    image=resolved_img,
+                    container_id=reuse_cid,
+                )
+                cid = str(res["container_id"])
+                self._candidate_containers[cand.id] = (
+                    cid,
+                    resolved_img,
+                    "offline",
+                    cached[3] if cached and reuse_cid else None,
+                )
+                await self.store.update_candidate(cand.id, container_id=cid)
+                payload = res
+                status = "success" if res.get("installed") else "error"
+            except SandboxUnavailableError as exc:
+                payload, status = {"unavailable": True, "error": str(exc)}, "error"
+            except (SandboxError, WorkspaceError, OSError) as exc:
+                payload, status = {"error": str(exc)}, "error"
+            return ToolMessage(
+                content=json.dumps(payload),
+                name=INSTALL_SANDBOX_DEPS,
+                tool_call_id=runtime.tool_call_id,
+                status=status,
+            )
+
+        @tool
         async def preview_candidate(
             runtime: ToolRuntime,
             action: str = "start",
@@ -1373,10 +1583,10 @@ class Runtime:
             image: str = "web",
             candidate_id: str | None = None,
         ) -> ToolMessage:
-            """Start or stop an isolated loopback preview server for Layer 3 visual inspection.
+            """Start or stop an offline (--network none) loopback preview server for Layer 3 inspection.
 
-            IMPORTANT: Bind the server to 0.0.0.0 inside the container (e.g. `--host 0.0.0.0`) so
-            Docker's host-loopback port publish (`127.0.0.1:<port>`) can reach it. Pass `path`
+            The preview container runs with zero internet access (--network none) and tunnels HTTP
+            over stdio from its internal loopback (127.0.0.1 or 0.0.0.0). Pass `path`
             (e.g. `/tetris.html`) when the built entry file is not `index.html`.
             """
             if self.sandbox is None:
@@ -1406,7 +1616,7 @@ class Runtime:
                     resolved_img = self.sandbox.resolve_image(image)
                     cached = self._candidate_containers.get(cand.id)
                     reuse_cid = cand.container_id
-                    if reuse_cid and (not cached or cached[3] != port or cached[1] != resolved_img):
+                    if reuse_cid and cached and (cached[1] != resolved_img or cached[2] != "offline"):
                         try:
                             await self.sandbox.cleanup_container(reuse_cid, cand.id)
                         except SandboxError:
@@ -1555,6 +1765,7 @@ class Runtime:
         return [
             open_candidate,
             run_candidate_check,
+            install_sandbox_deps,
             preview_candidate,
             apply_candidate,
             discard_candidate,
@@ -1623,6 +1834,24 @@ class Runtime:
         )
         middleware = [self.workspace.middleware(run), HistoryFence(self.store, run)]
         review_policy = self.workspace.review_policy(run)
+        if has_coding:
+            review_policy["apply_candidate"] = {
+                "allowed_decisions": ["approve", "reject"],
+                "when": _unanswered_review,
+                "description": (
+                    "Apply verified /workspace/ candidate changes to /project/ with SHA-256 "
+                    "freshness and readback verification, then destroy the sandbox container."
+                ),
+            }
+            review_policy[INSTALL_SANDBOX_DEPS] = {
+                "allowed_decisions": ["approve", "reject"],
+                "when": _unanswered_review,
+                "description": (
+                    "Verify and fetch these registry packages in a no-source container "
+                    "(OSV.dev malware/CVE scan + no install scripts), then install strictly "
+                    "offline inside the --network none sandbox."
+                ),
+            }
         if self._uses_browser_actions(run):
             review_policy[SUBMIT_PREVIEW] = {
                 "allowed_decisions": ["approve", "reject"],
@@ -1808,6 +2037,8 @@ class Runtime:
                     "system_prompt": prompt,
                     "tools": [*tools, *coding_tools, *history_tools, *knowledge_tools],
                     "middleware": [self.workspace.middleware(run), HistoryFence(self.store, run)],
+                    "permissions": self.workspace.permissions(run),
+                    "interrupt_on": review_policy,
                 }
             ],
             checkpointer=self.saver,
@@ -1919,6 +2150,22 @@ class Runtime:
                 can_decide = False
                 disabled_reason = desktop_error
                 break
+        deps_verifications = pending.get("deps_verifications") or {}
+        if deps_verifications:
+            enriched_interrupts = []
+            for item in review["interrupts"]:
+                new_actions = []
+                for idx, action in enumerate(item["action_requests"]):
+                    note = deps_verifications.get(f"{item['id']}:{idx}")
+                    if note:
+                        base_desc = str(action.get("description") or "").strip()
+                        action = {
+                            **action,
+                            "description": f"{base_desc}\n{note}" if base_desc else note,
+                        }
+                    new_actions.append(action)
+                enriched_interrupts.append({**item, "action_requests": new_actions})
+            review = {**review, "interrupts": enriched_interrupts}
         return {
             **review,
             "can_decide": can_decide,
@@ -2592,6 +2839,39 @@ class Runtime:
                                     **await mcp.windows_review_target(call["id"], call["name"], call["args"]),
                                 }
                             pending["windows_targets"] = targets
+                        deps_requests = [
+                            (f"{item['id']}:{index}", action)
+                            for item in review["interrupts"]
+                            for index, action in enumerate(item["action_requests"])
+                            if action["name"] == INSTALL_SANDBOX_DEPS
+                        ]
+                        if deps_requests:
+                            if self.sandbox is None:
+                                raise WorkspaceError("Sandbox runner is not configured.")
+                            deps_notes: dict[str, str] = {}
+                            for key, action in deps_requests:
+                                args = action.get("args") or {}
+                                eco = str(args.get("ecosystem") or "").strip().lower()
+                                pkgs = args.get("packages")
+                                if eco not in {"python", "node"} or not isinstance(pkgs, list) or not pkgs:
+                                    raise WorkspaceError(
+                                        "Invalid install_sandbox_deps request: provide ecosystem ('python'|'node') and non-empty packages list."
+                                    )
+                                try:
+                                    ver = await self.sandbox.verify_deps(eco, pkgs)
+                                except SandboxError as exc:
+                                    raise WorkspaceError(str(exc)) from exc
+                                if ver.get("blocked"):
+                                    reasons = "; ".join(ver.get("blocked_reasons") or ["Blocked by verification gate."])
+                                    raise WorkspaceError(f"Dependency verification blocked: {reasons}")
+                                parts = []
+                                for p in ver.get("packages") or []:
+                                    age = f"{p['age_days']}d old" if p.get("age_days") is not None else "age unknown"
+                                    adv = f", {len(p.get('advisories') or [])} advisories" if p.get("advisories") else ", 0 advisories"
+                                    warn = " [NEW PACKAGE WARNING <14d]" if p.get("new_package_warning") else ""
+                                    parts.append(f"{p.get('spec')} ({p.get('registry')}, {age}{adv}){warn}")
+                                deps_notes[key] = "Verified via OSV.dev + official registry: " + "; ".join(parts)
+                            pending["deps_verifications"] = deps_notes
                     outcome["pending_review"] = pending
                 except (BrowserObservationError, DesktopError, WorkspaceError, OSError) as exc:
                     outcome["pending_review"] = {
@@ -3434,8 +3714,11 @@ class Runtime:
                 messages.append({"role": "assistant", "content": live["text"]})
                 message_run_ids.append(run.id)
             outcome = run.outcome
-            if outcome.get("reason") in {"history_invalidated", "history_superseded"}:
-                outcome = {**outcome, "workspace_effects": await self.workspace.evidence(run.id)}
+            evidence = await self.workspace.evidence(run.id)
+            if outcome.get("reason") in {"history_invalidated", "history_superseded"} or (
+                evidence and len(evidence) > len(outcome.get("workspace_effects") or ())
+            ):
+                outcome = {**outcome, "workspace_effects": evidence}
             safe_runs.append(
                 {
                     "id": run.id,
@@ -3506,3 +3789,11 @@ class Runtime:
         await asyncio.gather(
             *(self._close_browser_session(thread_id) for thread_id in tuple(self._browser_sessions))
         )
+        if self.sandbox is not None and self._candidate_containers:
+            tracked = list(self._candidate_containers.items())
+            self._candidate_containers.clear()
+            for cand_id, entry in tracked:
+                try:
+                    await self.sandbox.cleanup_container(entry[0], cand_id)
+                except SandboxError:
+                    pass

@@ -1592,7 +1592,14 @@ class Store:
             return await self._set_workspace(project_id, payload, expected_revision)
 
     async def prepare_operation(
-        self, run_id: str, operation_id: str, tool_call_id: str, kind: str, payload: dict
+        self,
+        run_id: str,
+        operation_id: str,
+        tool_call_id: str,
+        kind: str,
+        payload: dict,
+        *,
+        allow_direct_commit: bool = False,
     ) -> tuple[WorkspaceOperation, bool]:
         if not all(
             isinstance(value, str) and value for value in (operation_id, tool_call_id, kind)
@@ -1619,7 +1626,9 @@ class Store:
                 if existing["request_digest"] != digest:
                     raise ConflictError("Operation identity was reused for a different action.")
                 return self._operation(existing), False
-            if parent["status"] in TERMINAL_STATUSES:
+            if parent["status"] in TERMINAL_STATUSES and not (
+                allow_direct_commit and kind.startswith("candidate_")
+            ):
                 raise ConflictError("A finalized run cannot prepare a new workspace operation.")
             stamp = _now()
             await self._execute(

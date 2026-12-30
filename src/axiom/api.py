@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import sqlite3
@@ -24,6 +25,8 @@ from axiom.records import Chat, Run
 from axiom.runtime import IncompatibleRunError, Runtime
 from axiom.storage import ConflictError, StorageError
 from axiom.workspace import WorkspaceError
+
+_SAFE_IMAGE_ATTACHMENT_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 
 
 class _Body(BaseModel):
@@ -79,17 +82,44 @@ class _ByokBody(_Body):
     api_key: str = Field(min_length=12, max_length=256)
 
 
+LOCAL_SESSION_COOKIE = "axiom_session"
+LOCAL_TOKEN_ENV = "AXIOM_LOCAL_TOKEN"
+
+
+def expected_local_token() -> str:
+    return os.environ.get(LOCAL_TOKEN_ENV, "").strip()
+
+
+def _has_valid_local_token(request: Request, expected: str) -> bool:
+    cookie = request.cookies.get(LOCAL_SESSION_COOKIE, "")
+    if cookie and hmac.compare_digest(cookie, expected):
+        return True
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        provided = auth[7:].strip()
+        if provided and hmac.compare_digest(provided, expected):
+            return True
+    return False
+
+
 def _local_request(request: Request) -> None:
-    """Keep the loopback workspace API out of cross-origin browser pages."""
+    """Keep the loopback workspace API out of cross-origin pages and unauthorized local processes."""
     if request.url.hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise HTTPException(403, "Use AXIOM's local address.")
     origin = request.headers.get("origin")
     if origin is not None and origin != f"{request.url.scheme}://{request.url.netloc}":
         raise HTTPException(403, "Use the AXIOM page to access this workspace.")
-    if request.method in {"GET", "HEAD"}:
-        return
-    if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
+    if request.method not in {"GET", "HEAD"} and request.headers.get("sec-fetch-site") in {
+        "cross-site",
+        "same-site",
+    }:
         raise HTTPException(403, "Use the AXIOM page to change this workspace.")
+    expected = expected_local_token()
+    if expected and not _has_valid_local_token(request, expected):
+        raise HTTPException(
+            401,
+            "Local session authentication required. Open AXIOM via the link printed by `axiom up`.",
+        )
 
 
 def _require_json(request: Request) -> None:
@@ -670,16 +700,23 @@ def register_api(app: FastAPI, settings: Settings) -> None:
         found = await _command(runtime.read_attachment(chat_id, attachment_id))
         if found is None:
             raise HTTPException(404, "Attachment not found in this chat.")
-        raw, mime_type, _name = found
-        return Response(
-            raw,
-            media_type=mime_type,
-            headers={
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-                "Cross-Origin-Resource-Policy": "same-origin",
-            },
-        )
+        raw, mime_type, name = found
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if mime_type in _SAFE_IMAGE_ATTACHMENT_MIMES:
+            served_mime = mime_type
+        else:
+            served_mime = "text/plain; charset=utf-8"
+            safe_name = "".join(
+                ch if (ch.isascii() and ch.isalnum() or ch in "._- ") else "_"
+                for ch in (name or "attachment.txt")
+            ).strip(" .") or "attachment.txt"
+            headers["Content-Disposition"] = f'attachment; filename="{safe_name[:120]}"'
+        return Response(raw, media_type=served_mime, headers=headers)
 
     @router.get("/chats/{chat_id}/sources/{source_id}")
     async def read_source(
@@ -738,6 +775,14 @@ def register_api(app: FastAPI, settings: Settings) -> None:
                 )
             )
         )
+
+    @router.post("/chats/{chat_id}/candidate/apply")
+    async def apply_chat_candidate(request: Request, chat_id: str) -> dict:
+        return await _command(_runtime(request).apply_chat_candidate(chat_id))
+
+    @router.post("/chats/{chat_id}/candidate/discard")
+    async def discard_chat_candidate(request: Request, chat_id: str) -> dict:
+        return await _command(_runtime(request).discard_chat_candidate(chat_id))
 
     @router.delete("/chats/{chat_id}", status_code=204)
     async def delete_chat(request: Request, chat_id: str) -> Response:

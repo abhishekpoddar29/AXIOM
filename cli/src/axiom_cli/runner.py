@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -443,6 +444,7 @@ def build_docker_run_command(
     api_key: str,
     sandbox_token: str | None = None,
     windows_token: str | None = None,
+    local_token: str | None = None,
     container_name: str = DEFAULT_CONTAINER_NAME,
     volume_name: str = DEFAULT_VOLUME,
     base_env: dict[str, str] | None = None,
@@ -555,8 +557,34 @@ def build_docker_run_command(
         )
         env["AXIOM_WINDOWS_TOKEN"] = windows_token
 
+    if local_token:
+        argv.extend(["-e", "AXIOM_LOCAL_TOKEN"])
+        env["AXIOM_LOCAL_TOKEN"] = local_token
+
     argv.append(image_ref)
     return argv, env
+
+
+def _cleanup_managed_sandboxes(docker_bin: str) -> None:
+    """Remove any orphaned AXIOM-managed sandbox check containers on shutdown."""
+    proc = subprocess.run(
+        [docker_bin, "ps", "-aq", "--filter", "label=io.axiom.managed=true"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return
+    ids = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if ids:
+        subprocess.run(
+            [docker_bin, "rm", "-f", *ids],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
 
 
 def _remove_container_if_exists(docker_bin: str, container_name: str = DEFAULT_CONTAINER_NAME) -> None:
@@ -656,6 +684,7 @@ def start_runtime(
     )
 
     _remove_container_if_exists(docker_bin)
+    local_token = secrets.token_urlsafe(32)
 
     argv, env = build_docker_run_command(
         docker_bin=docker_bin,
@@ -668,6 +697,7 @@ def start_runtime(
         api_key=api_key,
         sandbox_token=tokens["sandbox_token"] if enable_sidecars else None,
         windows_token=tokens["windows_token"] if (enable_sidecars and os.name == "nt") else None,
+        local_token=local_token,
     )
 
     if on_status:
@@ -677,8 +707,10 @@ def start_runtime(
         raise RunnerError(f"Failed to start AXIOM container:\n{(proc.stderr or proc.stdout).strip()}")
 
     wait_for_axiom_health(docker_bin, port)
+    base_url = f"http://127.0.0.1:{port}"
     return {
-        "url": f"http://127.0.0.1:{port}",
+        "url": base_url,
+        "open_url": f"{base_url}/?token={local_token}",
         "container": DEFAULT_CONTAINER_NAME,
         "image": runtime_image_ref(tag),
         "sidecars": sidecars,
@@ -687,7 +719,7 @@ def start_runtime(
 
 
 def stop_runtime(store: LocalStore) -> bool:
-    """Stop AXIOM container (preserving data volume) and clean up host sidecars."""
+    """Stop AXIOM container (preserving data volume), orphan sandboxes, and host sidecars."""
     docker_bin = shutil.which("docker")
     stopped = False
     if docker_bin and _container_state(docker_bin) is not None:
@@ -699,6 +731,8 @@ def stop_runtime(store: LocalStore) -> bool:
         )
         _remove_container_if_exists(docker_bin)
         stopped = True
+    if docker_bin:
+        _cleanup_managed_sandboxes(docker_bin)
     stop_sidecars(store)
     return stopped
 

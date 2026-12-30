@@ -151,6 +151,48 @@ def test_text_and_image_attachments_reach_model_and_serve_cleanly(settings):
         assert served.content == png_bytes
         assert served.headers["content-type"] == "image/png"
         assert served.headers["x-content-type-options"] == "nosniff"
+        assert served.headers["content-security-policy"] == "default-src 'none'; sandbox"
+
+        # Text attachment must always be stored and served as sandboxed text/plain attachment.
+        assert txt_att["mime_type"] == "text/plain"
+        served_txt = client.get(f"/api/v1/chats/{chat_id}/attachments/{txt_att['id']}")
+        assert served_txt.status_code == 200
+        assert served_txt.headers["content-type"].startswith("text/plain")
+        assert served_txt.headers["content-disposition"] == 'attachment; filename="app.py"'
+        assert served_txt.headers["content-security-policy"] == "default-src 'none'; sandbox"
+        assert served_txt.headers["x-content-type-options"] == "nosniff"
+
+        # Untrusted text/html or image/svg+xml MIME claims on text attachments cannot trigger XSS.
+        xss_attempt = client.post(
+            f"/api/v1/chats/{chat_id}/messages",
+            json={
+                "text": "Check this snippet",
+                "model_key": "flash",
+                "submission_id": str(uuid4()),
+                "attachments": [
+                    {
+                        "name": "page.html",
+                        "kind": "text",
+                        "mime_type": "text/html",
+                        "content": "<script>alert(1)</script>",
+                    }
+                ],
+            },
+            headers=_headers(),
+        )
+        assert xss_attempt.status_code == 202
+        for _ in range(80):
+            snap2 = client.get(f"/api/v1/chats/{chat_id}").json()
+            if len(snap2["runs"]) >= 2 and snap2["runs"][1]["status"] == "completed":
+                break
+            time.sleep(0.05)
+        html_att = snap2["runs"][1]["attachments"][0]
+        assert html_att["mime_type"] == "text/plain"
+        served_html = client.get(f"/api/v1/chats/{chat_id}/attachments/{html_att['id']}")
+        assert served_html.status_code == 200
+        assert served_html.headers["content-type"].startswith("text/plain")
+        assert "attachment" in served_html.headers["content-disposition"]
+        assert served_html.headers["content-security-policy"] == "default-src 'none'; sandbox"
 
         # Verify model actually received multimodal blocks (text + image_url) with attached code.
         assert driver.calls

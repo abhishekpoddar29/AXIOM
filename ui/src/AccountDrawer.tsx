@@ -289,7 +289,7 @@ export function AccountDrawer({
                 </button>
               </form>
               <p className="muted byok-note">
-                Stored locally in <code>/data/credentials/</code> (excluded from backups) and takes effect on your next message.
+                Stored locally in <code>/data/credentials/</code> (0600, excluded from backups) and takes effect on your next message. For OS Keyring encryption, run <code>axiom config --byok</code>.
               </p>
               {byokSaved && <p className="byok-saved">{byokSaved}</p>}
               {byokError && <p className="field-error" role="alert">{byokError}</p>}

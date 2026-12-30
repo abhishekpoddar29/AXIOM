@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from axiom._fs_guard import is_protected_name, is_reparse_or_symlink
+
 MANIFEST_VERSION = 1
 DEFAULT_MAX_FILES = 2000
 DEFAULT_MAX_BYTES = 25 * 1024 * 1024
@@ -138,17 +140,14 @@ def is_excluded(relpath: str, *, is_dir: bool = False) -> bool:
     parts = tuple(part.casefold() for part in relpath.split("/") if part)
     if not parts:
         return True
+    if any(is_protected_name(part) for part in parts):
+        return True
     name = parts[-1]
     if any(part in EXCLUDED_DIRS or part in EXCLUDED_SECRET_DIRS for part in parts[:-1]):
         return True
     if is_dir:
         return name in EXCLUDED_DIRS or name in EXCLUDED_SECRET_DIRS
-    return (
-        name == ".env"
-        or name.startswith(".env.")
-        or name in SECRET_NAMES
-        or name.endswith(SECRET_SUFFIXES)
-    )
+    return name in SECRET_NAMES or name.endswith(SECRET_SUFFIXES)
 
 
 def compute_manifest_digest(
@@ -205,22 +204,28 @@ def _scan_directory(
 
         for entry in entries:
             rel = "/".join((*prefix, entry.name))
-            is_symlink = entry.is_symlink()
-            is_dir = False if is_symlink else entry.is_dir(follow_symlinks=False)
+            try:
+                entry_stat = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise SnapshotError(f"Could not inspect entry {rel}: {exc}") from exc
+            is_symlink = entry.is_symlink() or is_reparse_or_symlink(entry_stat)
+            is_dir = False if is_symlink else stat.S_ISDIR(entry_stat.st_mode)
             if is_excluded(rel, is_dir=is_dir):
                 continue
             rel = normalize_relpath(rel)
             if is_symlink:
-                raise SnapshotError(f"Symlinks are not allowed in tracked snapshots: {rel}")
+                raise SnapshotError(
+                    f"Symlinks and junctions are not allowed in tracked snapshots: {rel}"
+                )
             _register_namespace(rel, is_dir=is_dir, namespace=namespace)
             path = directory / entry.name
             if is_dir:
                 walk(path, (*prefix, entry.name))
                 continue
-            if not entry.is_file(follow_symlinks=False):
+            if not stat.S_ISREG(entry_stat.st_mode):
                 raise SnapshotError(f"Special file is not allowed in tracked snapshots: {rel}")
             try:
-                st = entry.stat(follow_symlinks=False)
+                st = entry_stat
                 data = path.read_bytes()
             except OSError as exc:
                 raise SnapshotError(f"Could not read file {rel}: {exc}") from exc

@@ -133,7 +133,9 @@ def save_attachments(
                 raise ValueError(
                     f"Combined attached text files exceed {MAX_TOTAL_TEXT_BYTES // 1024} KiB."
                 )
-            mime = str(item.get("mime_type") or "text/plain").strip()[:80] or "text/plain"
+            # Never trust client-supplied MIME types for text attachments; always serve as plain text
+            # to prevent stored same-origin XSS (e.g., text/html or image/svg+xml on 127.0.0.1).
+            mime = "text/plain"
             att_id = str(uuid4())
             path = _attachment_path(data_dir, chat_id, att_id, ".txt")
             staged.append((path, encoded))

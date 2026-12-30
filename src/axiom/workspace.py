@@ -1623,11 +1623,16 @@ class Workspace:
         candidate_id: str | None = None,
         *,
         allow_unchecked: bool = False,
+        direct_user_commit: bool = False,
     ) -> dict:
         """Apply verified candidate changes to /project/ with freshness preflight and readback."""
         return await _drain(
             self._apply_candidate(
-                run, tool_call_id, candidate_id=candidate_id, allow_unchecked=allow_unchecked
+                run,
+                tool_call_id,
+                candidate_id=candidate_id,
+                allow_unchecked=allow_unchecked,
+                direct_user_commit=direct_user_commit,
             )
         )
 
@@ -1638,6 +1643,7 @@ class Workspace:
         *,
         candidate_id: str | None = None,
         allow_unchecked: bool = False,
+        direct_user_commit: bool = False,
     ) -> dict:
         if not run.project_id:
             raise WorkspaceError("Select a project before applying a candidate.")
@@ -1778,7 +1784,12 @@ class Workspace:
                     "container_path": binding["container_path"],
                 }
                 operation, _ = await self.store.prepare_operation(
-                    run.id, op_id, f"{tool_call_id}:{rel}", f"candidate_{op_kind}", op_payload
+                    run.id,
+                    op_id,
+                    f"{tool_call_id}:{rel}",
+                    f"candidate_{op_kind}",
+                    op_payload,
+                    allow_direct_commit=direct_user_commit,
                 )
                 started = False
                 try:
@@ -1843,7 +1854,7 @@ class Workspace:
                     )
 
             await self.store.update_candidate(
-                candidate.id, status="applied", apply_progress=progress
+                candidate.id, status="applied", container_id=None, apply_progress=progress
             )
             shutil.rmtree(cand_dir, ignore_errors=True)
             return {

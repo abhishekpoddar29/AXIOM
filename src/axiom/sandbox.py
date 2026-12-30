@@ -243,13 +243,18 @@ class SandboxClient:
         network_mode: str = "offline",
         preview_port: int | None = None,
     ) -> str:
+        if network_mode != "offline":
+            raise SandboxError(
+                "Candidate containers are strictly offline (--network none). "
+                "Use install_sandbox_deps for verified 2-phase dependency installation."
+            )
         resolved = self.resolve_image(image)
         res = await self._post(
             "create",
             {
                 "candidate_id": candidate_id,
                 "image": resolved,
-                "network_mode": network_mode,
+                "network_mode": "offline",
                 "preview_port": preview_port,
             },
             timeout=30.0,
@@ -258,6 +263,39 @@ class SandboxClient:
         if not isinstance(container_id, str) or not container_id:
             raise SandboxError("Sandbox runner did not return a container_id.")
         return container_id
+
+    async def verify_deps(self, ecosystem: str, packages: list[str]) -> dict[str, Any]:
+        """Run host-side OSV.dev malware/CVE + official registry verification before approval."""
+        return await self._post(
+            "verify_deps",
+            {"ecosystem": ecosystem, "packages": list(packages)},
+            timeout=20.0,
+        )
+
+    async def install_deps(
+        self,
+        candidate_id: str,
+        ecosystem: str,
+        packages: list[str],
+        *,
+        image: str | None = None,
+        container_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch verified packages in a no-source container, then install offline in --network none."""
+        resolved_img = self.resolve_image(image or ("python" if ecosystem == "python" else "web"))
+        cid = container_id or await self.create_container(
+            candidate_id, image=resolved_img, network_mode="offline"
+        )
+        return await self._post(
+            "install_deps",
+            {
+                "container_id": cid,
+                "candidate_id": candidate_id,
+                "ecosystem": ecosystem,
+                "packages": list(packages),
+            },
+            timeout=240.0,
+        )
 
     async def run_check(
         self,
@@ -277,6 +315,11 @@ class SandboxClient:
         """Pack candidate_dir, verify SHA-256 in container, execute check, reconcile mutations."""
         if layer not in {"logic", "gui"}:
             raise SandboxError("Check layer must be 'logic' or 'gui'.")
+        if network_mode != "offline":
+            raise SandboxError(
+                "run_candidate_check is strictly offline (--network none). "
+                "Use install_sandbox_deps for verified dependency installation."
+            )
 
         async def _emit(ev: dict[str, Any]) -> None:
             if on_event is not None:

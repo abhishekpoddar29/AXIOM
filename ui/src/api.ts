@@ -177,6 +177,7 @@ export type SandboxState = {
   command: string | null;
   candidate_digest: string | null;
   verified_digest: string | null;
+  can_apply?: boolean;
   file_count: number;
   archive_bytes: number;
   exit_code: number | null;
@@ -340,6 +341,20 @@ export function send<T>(path: string, body: object, method = "POST", signal?: Ab
     body: JSON.stringify(body),
     signal,
   });
+}
+
+export function applyCandidate(chatId: string) {
+  return request<{ candidate_id: string; status: string; verified_digest: string }>(
+    `${chatPath(chatId)}/candidate/apply`,
+    { method: "POST" },
+  );
+}
+
+export function discardCandidate(chatId: string) {
+  return request<{ candidate_id: string; discarded: boolean }>(
+    `${chatPath(chatId)}/candidate/discard`,
+    { method: "POST" },
+  );
 }
 
 export function errorMessage(error: unknown) {

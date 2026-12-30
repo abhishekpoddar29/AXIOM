@@ -10,11 +10,12 @@ import {
   RefreshCw,
   ShieldCheck,
   Terminal,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { SandboxState } from "./api";
+import { applyCandidate, discardCandidate, errorMessage, type SandboxState } from "./api";
 
 type Tab = "live" | "frames" | "preview" | "files";
 
@@ -35,11 +36,114 @@ function statusBadge(sandbox: SandboxState | null) {
   return { label: sandbox.status, cls: "is-idle" };
 }
 
-export function SandboxDrawer({
+export function CandidateCommitCard({
+  chatId,
   sandbox,
+  disabled = false,
+  compact = false,
+}: {
+  chatId: string;
+  sandbox: SandboxState;
+  disabled?: boolean;
+  compact?: boolean;
+}) {
+  const [busy, setBusy] = useState<"apply" | "discard" | null>(null);
+  const [error, setError] = useState("");
+  const diff = sandbox.diff ?? { created: [], updated: [], deleted: [] };
+  const items = [
+    ...diff.created.map((p) => ({ kind: "created" as const, sym: "+", path: p })),
+    ...diff.updated.map((p) => ({ kind: "updated" as const, sym: "~", path: p })),
+    ...diff.deleted.map((p) => ({ kind: "deleted" as const, sym: "-", path: p })),
+  ];
+  if (!sandbox.active || items.length === 0) return null;
+  const canApply = Boolean(sandbox.can_apply);
+
+  async function handle(action: "apply" | "discard") {
+    setBusy(action);
+    setError("");
+    try {
+      if (action === "apply") {
+        await applyCandidate(chatId);
+      } else {
+        await discardCandidate(chatId);
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className={`candidate-commit-card ${compact ? "is-compact" : ""}`} aria-label="Apply candidate changes">
+      <div className="candidate-commit-head">
+        <div className="candidate-commit-title">
+          <ShieldCheck size={15} />
+          <strong>
+            {items.length} file{items.length === 1 ? "" : "s"} ready in /workspace/
+          </strong>
+        </div>
+        <span className={`sandbox-pill ${canApply ? "is-ok" : "is-open"}`}>
+          {canApply ? `Verified SHA ${shortDigest(sandbox.verified_digest)}` : "Check required before apply"}
+        </span>
+      </div>
+      {!compact && (
+        <ul className="sandbox-diff-list candidate-commit-files">
+          {items.slice(0, 8).map((item) => (
+            <li key={`${item.kind}:${item.path}`} className={`diff-${item.kind}`}>
+              <span>{item.sym}</span> <code>{item.path}</code>
+            </li>
+          ))}
+          {items.length > 8 && (
+            <li className="muted">…and {items.length - 8} more file(s)</li>
+          )}
+        </ul>
+      )}
+      {error && <p className="field-error" role="alert">{error}</p>}
+      <div className="candidate-commit-actions">
+        <button
+          type="button"
+          className="button-primary candidate-apply-btn"
+          disabled={disabled || busy !== null || !canApply}
+          title={
+            canApply
+              ? "Commit verified files to your host project folder and destroy the sandbox container"
+              : "Run offline checks against the latest edits before applying"
+          }
+          onClick={() => void handle("apply")}
+        >
+          {busy === "apply" ? (
+            <><Loader2 size={13} className="spin" /> Applying…</>
+          ) : (
+            <><CheckCircle2 size={13} /> Approve &amp; Apply to Project</>
+          )}
+        </button>
+        <button
+          type="button"
+          className="candidate-discard-btn"
+          disabled={disabled || busy !== null}
+          onClick={() => void handle("discard")}
+        >
+          {busy === "discard" ? (
+            <><Loader2 size={13} className="spin" /> Discarding…</>
+          ) : (
+            <><Trash2 size={13} /> Discard</>
+          )}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export function SandboxDrawer({
+  chatId,
+  sandbox,
+  disabled = false,
   onClose,
 }: {
+  chatId: string | null;
   sandbox: SandboxState | null;
+  disabled?: boolean;
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("live");
@@ -372,6 +476,14 @@ export function SandboxDrawer({
 
             {tab === "files" && (
               <div className="sandbox-section">
+                {chatId && (
+                  <CandidateCommitCard
+                    chatId={chatId}
+                    sandbox={sandbox}
+                    disabled={disabled}
+                    compact
+                  />
+                )}
                 <div className="sandbox-digest-box">
                   <div>
                     <small className="muted">Current /workspace/ SHA-256</small>
